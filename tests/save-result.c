@@ -7,7 +7,7 @@
 
 static int cancelAt, prompts, warnings, broadcasts, userWrites, sysWrites, closeAttempts;
 static BOOL userOK, sysOK;
-static BOOL externalUser;
+static BOOL externalUser, backupExists, backupReadable;
 
 static int WINAPI FakeMessageBox(HWND owner, LPCWSTR text, LPCWSTR title, UINT flags)
 {
@@ -33,9 +33,31 @@ static wchar_t *FakeBackup(const PathList *user, const PathList *sys)
     return NULL;
 }
 
+static wchar_t *FakeLatestBackup(void)
+{
+    const wchar_t name[] = L"fixture-backup.txt";
+    if (!backupExists) return NULL;
+    wchar_t *copy = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, sizeof(name));
+    assert(copy);
+    CopyMemory(copy, name, sizeof(name));
+    return copy;
+}
+
+static BOOL FakeLoadBackup(const wchar_t *name, PathList *user, PathList *sys)
+{
+    assert(lstrcmpW(name, L"fixture-backup.txt") == 0);
+    assert(!user->is_system && sys->is_system);
+    if (!backupReadable) return FALSE;
+    assert(PathList_Add(user, L"RestoredUserPath"));
+    assert(PathList_Add(sys, L"RestoredSystemPath"));
+    return TRUE;
+}
+
 #define MessageBoxW FakeMessageBox
 #define RegCreateKeyExW FakeCreateKey
 #define Backup_Save FakeBackup
+#define Backup_FindLatest FakeLatestBackup
+#define Backup_Load FakeLoadBackup
 #include "../src/ui.c"
 
 BOOL Reg_ReadUserPath(HKEY root, wchar_t **out, DWORD *len)
@@ -89,7 +111,7 @@ static void Reset(BOOL editUser, BOOL editSys)
     if (editSys) assert(PathList_Set(&g_sysPath, 0, L"NewSystemPath"));
     g_hasSnapshot = g_app.dirty = TRUE;
     userOK = sysOK = TRUE;
-    externalUser = FALSE;
+    externalUser = backupExists = backupReadable = FALSE;
     cancelAt = prompts = warnings = broadcasts = userWrites = sysWrites = closeAttempts = 0;
 }
 
@@ -139,6 +161,31 @@ int main(void)
 
     Reset(FALSE, FALSE);
     assert(DoSave() && !g_app.dirty && prompts == 0 && userWrites == 0 && sysWrites == 0);
-    puts("WinPath save and close regression tests passed.");
+    Reset(FALSE, FALSE);
+    g_app.dirty = FALSE;
+    DoRestore();
+    assert(!g_app.dirty && prompts == 1);
+
+    Reset(FALSE, FALSE);
+    g_app.dirty = FALSE;
+    backupExists = TRUE;
+    DoRestore();
+    assert(!g_app.dirty && lstrcmpW(g_sysPath.entries[0].path, L"OldSystemPath") == 0);
+
+    Reset(TRUE, FALSE);
+    backupExists = backupReadable = TRUE;
+    cancelAt = 1;
+    DoRestore();
+    assert(g_app.dirty && lstrcmpW(g_userPath.entries[0].path, L"NewUserPath") == 0);
+
+    Reset(FALSE, FALSE);
+    g_app.dirty = FALSE;
+    backupExists = backupReadable = TRUE;
+    DoRestore();
+    assert(g_app.dirty && lstrcmpW(g_userPath.entries[0].path, L"RestoredUserPath") == 0);
+    assert(lstrcmpW(g_sysPath.entries[0].path, L"RestoredSystemPath") == 0);
+    assert(!userWrites && !sysWrites && !broadcasts);
+
+    puts("WinPath save, close, and restore regression tests passed.");
     return 0;
 }
