@@ -19,14 +19,16 @@ exit /b 1
 
 :msvc
 echo [INFO] Building with MSVC ...
+rc.exe /nologo /I src /I res /fo build\resource.res src\resource.rc
+if errorlevel 1 exit /b 1
 cl.exe /nologo /O1 /Os /W4 /GS /guard:cf /DUNICODE /D_UNICODE ^
     /Fobuild\ ^
     /Febuild\winpath.exe ^
-    src\main.c src\ui.c src\path.c src\registry.c src\resource.rc ^
+    src\main.c src\ui.c src\path.c src\registry.c build\resource.res ^
     /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF ^
     /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA ^
     /INCREMENTAL:NO /MANIFEST:NO ^
-    comctl32.lib advapi32.lib shell32.lib user32.lib gdi32.lib shlwapi.lib ole32.lib
+    comctl32.lib advapi32.lib shell32.lib user32.lib gdi32.lib shlwapi.lib ole32.lib comdlg32.lib
 if %errorlevel% neq 0 (
     echo [ERROR] MSVC build failed.
     exit /b 1
@@ -58,7 +60,7 @@ if %errorlevel% neq 0 goto :gcc_fail
 REM Step 3: Link (with ASLR, NX, high-entropy VA)
 gcc -mwindows -municode -o build\winpath.exe ^
     build\main.o build\ui.o build\path.o build\registry.o build\resource.o ^
-    -lcomctl32 -ladvapi32 -lshell32 -luser32 -lgdi32 -lshlwapi -lole32 ^
+    -lcomctl32 -ladvapi32 -lshell32 -luser32 -lgdi32 -lshlwapi -lole32 -lcomdlg32 ^
     -Wl,--gc-sections,--dynamicbase,--nxcompat,--high-entropy-va
 if %errorlevel% neq 0 goto :gcc_fail
 
