@@ -301,28 +301,65 @@ static int CheckExternalChanges(void)
     return result;
 }
 
-static void DoSave(void)
+/* Compare only the text that will be persisted, not validation flags. */
+static BOOL PathTextChanged(const PathList *before, const PathList *after)
 {
-    wchar_t *joined, *diffUser, *diffSys, *diffMsg, *backupFile;
+    int i;
+    if (before->count != after->count) return TRUE;
+    for (i = 0; i < after->count; i++) {
+        if (lstrcmpW(before->entries[i].path, after->entries[i].path) != 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL WriteEditedPath(const PathList *edited, PathList *snapshot, wchar_t **raw)
+{
+    wchar_t *joined = PathList_Join(edited);
+    DWORD bytes;
+    BOOL ok;
+    if (!joined) return FALSE;
+    bytes = (lstrlenW(joined) + 1) * sizeof(wchar_t);
+    ok = edited->is_system ? Reg_WriteSystemPath(joined, bytes)
+                           : Reg_WriteUserPath(joined, bytes);
+    if (!ok) {
+        HeapFree(GetProcessHeap(), 0, joined);
+        return FALSE;
+    }
+    if (*raw) HeapFree(GetProcessHeap(), 0, *raw);
+    *raw = joined;
+    CopyMemory(snapshot, edited, sizeof(PathList));
+    return TRUE;
+}
+
+static BOOL DoSave(void)
+{
+    wchar_t *diffUser, *diffSys, *diffMsg, *backupFile;
+    BOOL userChanged = !g_hasSnapshot || PathTextChanged(&g_snapshotUser, &g_userPath);
+    BOOL sysChanged = !g_hasSnapshot || PathTextChanged(&g_snapshotSys, &g_sysPath);
+    BOOL userSaved = FALSE, sysSaved = FALSE;
     int rc;
     int diffLen;
 
-    /* Check for external changes. */
-    rc = CheckExternalChanges();
+    if (!userChanged && !sysChanged) {
+        g_app.dirty = FALSE;
+        UI_UpdateStatus();
+        return TRUE;
+    }
+
+    /* Never overwrite the unedited PATH. */
+    rc = CheckExternalChanges() & ((userChanged ? 1 : 0) | (sysChanged ? 2 : 0));
     if (rc) {
         wchar_t msg[256];
         wsprintfW(msg, L"PATH has been modified externally since WinPath Editor was opened.\n"
                        L"Changes detected in: %s%s%s\n\n"
-                       L"Click OK to overwrite external changes, or Cancel to reload.",
+                       L"Click OK to overwrite external changes, or Cancel to keep editing.",
                   (rc & 1) ? L"User PATH" : L"",
                   (rc & 3) == 3 ? L" and " : L"",
                   (rc & 2) ? L"System PATH" : L"");
         rc = MessageBoxW(g_app.hMain, msg, L"External Changes Detected",
                          MB_OKCANCEL | MB_ICONWARNING);
-        if (rc == IDCANCEL) {
-            DoRefresh();
-            return;
-        }
+        if (rc != IDOK) return FALSE;
     }
 
     /* Build diff preview. */
@@ -352,7 +389,7 @@ static void DoSave(void)
     if (diffSys)  HeapFree(GetProcessHeap(), 0, diffSys);
     if (diffMsg)  HeapFree(GetProcessHeap(), 0, diffMsg);
 
-    if (rc != IDOK) return;
+    if (rc != IDOK) return FALSE;
 
     /* Auto-backup before saving. */
     backupFile = Backup_Save(&g_userPath, &g_sysPath);
@@ -365,38 +402,32 @@ static void DoSave(void)
         HeapFree(GetProcessHeap(), 0, backupFile);
     }
 
-    /* Save user PATH. */
-    joined = PathList_Join(&g_userPath);
-    if (joined) {
-        Reg_WriteUserPath(joined, (lstrlenW(joined) + 1) * sizeof(wchar_t));
-        HeapFree(GetProcessHeap(), 0, joined);
-    }
+    if (userChanged)
+        userSaved = WriteEditedPath(&g_userPath, &g_snapshotUser, &g_rawUserAtLoad);
+    if (sysChanged)
+        sysSaved = WriteEditedPath(&g_sysPath, &g_snapshotSys, &g_rawSysAtLoad);
 
-    /* Save system PATH (may fail without admin). */
-    joined = PathList_Join(&g_sysPath);
-    if (joined) {
-        if (!Reg_WriteSystemPath(joined, (lstrlenW(joined) + 1) * sizeof(wchar_t))) {
-            rc = MessageBoxW(g_app.hMain,
-                L"Failed to write system PATH.\nRetry as Administrator?",
-                L"WinPath Editor", MB_YESNO | MB_ICONWARNING);
-            if (rc == IDYES) {
-                /* Re-launch self as admin. */
-                wchar_t exe[MAX_PATH];
-                GetModuleFileNameW(NULL, exe, MAX_PATH);
-                ShellExecuteW(NULL, L"runas", exe, NULL, NULL, SW_SHOWNORMAL);
-                PostQuitMessage(0);
-            }
-        }
-        HeapFree(GetProcessHeap(), 0, joined);
-    }
-
-    Reg_BroadcastEnvChange();
-    g_app.dirty = FALSE;
-    /* Update snapshot to current state. */
-    SaveSnapshot();
+    if (userSaved || sysSaved) Reg_BroadcastEnvChange();
+    g_app.dirty = (userChanged && !userSaved) || (sysChanged && !sysSaved);
     UI_UpdateStatus();
+
+    if (g_app.dirty) {
+        const wchar_t *message;
+        if (userChanged && !userSaved && sysChanged && !sysSaved)
+            message = L"Neither User PATH nor System PATH was saved.";
+        else if (userChanged && !userSaved)
+            message = sysSaved ? L"System PATH was saved, but User PATH was not."
+                               : L"User PATH was not saved.";
+        else
+            message = userSaved ? L"User PATH was saved, but System PATH was not. Check administrator permissions."
+                                : L"System PATH was not saved. Check administrator permissions.";
+        MessageBoxW(g_app.hMain, message, L"WinPath Editor", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+
     MessageBoxW(g_app.hMain, L"PATH saved successfully.\nNew terminals will pick up changes.",
                 L"WinPath Editor", MB_OK | MB_ICONINFORMATION);
+    return TRUE;
 }
 
 static void DoRestore(void)
@@ -869,7 +900,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 L"You have unsaved changes. Save before quitting?",
                 L"WinPath Editor", MB_YESNOCANCEL | MB_ICONQUESTION);
             if (rc == IDCANCEL) return 0;
-            if (rc == IDYES) DoSave();
+            if (rc == IDYES && !DoSave()) return 0;
         }
         /* Save window position to registry. */
         {

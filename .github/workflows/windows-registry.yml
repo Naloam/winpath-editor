@@ -21,3 +21,6 @@ jobs:
           call build.bat msvc || exit /b 1
           cl /nologo /W4 /Fobuild\ /Febuild\registry-path-type.exe tests\registry-path-type.c advapi32.lib user32.lib || exit /b 1
           build\registry-path-type.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /W4 /DUNICODE /D_UNICODE /Fobuild\ /Febuild\save-result.exe tests\save-result.c src\path.c comctl32.lib advapi32.lib shell32.lib user32.lib gdi32.lib shlwapi.lib ole32.lib comdlg32.lib || exit /b 1
+          build\save-result.exe
