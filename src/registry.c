@@ -49,13 +49,24 @@ static BOOL WriteRegValue(HKEY root, const wchar_t *subkey, const wchar_t *value
 {
     HKEY hKey;
     LONG rc;
-    DWORD disp;
+    DWORD type = REG_SZ;
 
-    rc = RegCreateKeyExW(root, subkey, 0, NULL, 0, KEY_WRITE, NULL, &hKey, &disp);
+    rc = RegCreateKeyExW(root, subkey, 0, NULL, 0,
+                         KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &hKey, NULL);
     if (rc != ERROR_SUCCESS)
         return FALSE;
 
-    rc = RegSetValueExW(hKey, value, 0, REG_SZ, (const BYTE *)data, len_bytes);
+    /* Preserve the existing type so embedded %VARIABLE% references
+       remain expandable. Do not overwrite unexpected registry types. */
+    rc = RegQueryValueExW(hKey, value, NULL, &type, NULL, NULL);
+    if (rc == ERROR_FILE_NOT_FOUND) {
+        type = REG_SZ;
+    } else if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+        RegCloseKey(hKey);
+        return FALSE;
+    }
+
+    rc = RegSetValueExW(hKey, value, 0, type, (const BYTE *)data, len_bytes);
     RegCloseKey(hKey);
     return (rc == ERROR_SUCCESS);
 }
