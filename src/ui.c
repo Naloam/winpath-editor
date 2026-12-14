@@ -433,7 +433,7 @@ static BOOL DoSave(void)
 static void DoRestore(void)
 {
     wchar_t *latest;
-    PathList tmpUser, tmpSys;
+    PathList *loaded;
     int rc;
 
     latest = Backup_FindLatest();
@@ -443,32 +443,40 @@ static void DoRestore(void)
         return;
     }
 
-    PathList_Init(&tmpUser, FALSE);
-    PathList_Init(&tmpSys, TRUE);
-
-    if (!Backup_Load(latest, &tmpUser, &tmpSys)) {
-        MessageBoxW(g_app.hMain, L"Failed to read backup file.", L"Restore Backup", MB_OK | MB_ICONERROR);
+    /* Two full PathLists are larger than the default Windows thread stack. */
+    loaded = (PathList *)HeapAlloc(GetProcessHeap(), 0, 2 * sizeof(*loaded));
+    if (!loaded) {
+        MessageBoxW(g_app.hMain, L"Not enough memory to read the backup.", L"Restore Backup", MB_OK | MB_ICONERROR);
         HeapFree(GetProcessHeap(), 0, latest);
         return;
+    }
+    PathList_Init(&loaded[0], FALSE);
+    PathList_Init(&loaded[1], TRUE);
+
+    if (!Backup_Load(latest, &loaded[0], &loaded[1])) {
+        MessageBoxW(g_app.hMain, L"Failed to read backup file.", L"Restore Backup", MB_OK | MB_ICONERROR);
+        goto done;
     }
 
     /* Show what will be restored. */
     {
         wchar_t msg[512];
         wsprintfW(msg, L"Restore from:\n%s\n\nUser PATH: %d entries\nSystem PATH: %d entries\n\nThis will replace your current edits.",
-                  latest, tmpUser.count, tmpSys.count);
+                  latest, loaded[0].count, loaded[1].count);
         rc = MessageBoxW(g_app.hMain, msg, L"Restore Backup", MB_OKCANCEL | MB_ICONQUESTION);
     }
 
     if (rc == IDOK) {
-        CopyMemory(&g_userPath, &tmpUser, sizeof(PathList));
-        CopyMemory(&g_sysPath,  &tmpSys,  sizeof(PathList));
+        CopyMemory(&g_userPath, &loaded[0], sizeof(PathList));
+        CopyMemory(&g_sysPath,  &loaded[1], sizeof(PathList));
         PathList_Validate(&g_userPath);
         PathList_Validate(&g_sysPath);
         g_app.dirty = TRUE;
         UI_RefreshLists();
     }
 
+done:
+    HeapFree(GetProcessHeap(), 0, loaded);
     HeapFree(GetProcessHeap(), 0, latest);
 }
 
