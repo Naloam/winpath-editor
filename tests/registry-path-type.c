@@ -61,6 +61,20 @@ int main(void)
         fputs("Unexpected value should be left untouched\n", stderr);
         goto cleanup;
     }
+    {
+        wchar_t *raw = NULL;
+        LONG rc = ReadRegValue(HKEY_CURRENT_USER, subkey, L"Expandable", &raw, NULL);
+        BOOL matches = rc == ERROR_SUCCESS && raw && lstrcmpW(raw, new_path) == 0;
+        if (raw) HeapFree(GetProcessHeap(), 0, raw);
+        if (!matches
+            || ReadRegValue(HKEY_CURRENT_USER, subkey, L"Missing", &raw, NULL) != ERROR_FILE_NOT_FOUND
+            || raw != NULL
+            || ReadRegValue(HKEY_CURRENT_USER, subkey, L"Other", &raw, NULL) != ERROR_INVALID_DATATYPE
+            || raw != NULL) {
+            fputs("Backup read must preserve raw text and distinguish missing from unreadable values\n", stderr);
+            goto cleanup;
+        }
+    }
     puts("Registry PATH value type checks passed");
     result = 0;
 

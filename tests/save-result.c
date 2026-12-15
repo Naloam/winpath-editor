@@ -2,12 +2,15 @@
 #include <windows.h>
 #include <assert.h>
 #include <stdio.h>
+#include <wchar.h>
 #include "../src/path.h"
 #include "../src/registry.h"
 
 static int cancelAt, prompts, warnings, broadcasts, userWrites, sysWrites, closeAttempts;
 static BOOL userOK, sysOK;
-static BOOL externalUser, backupExists, backupReadable;
+static BOOL externalUser, backupExists, backupReadable, backupOK, missingUser, readFails;
+static BOOL writeBeforeBackup, userWasWritten, sysWasWritten;
+static int backups;
 
 static int WINAPI FakeMessageBox(HWND owner, LPCWSTR text, LPCWSTR title, UINT flags)
 {
@@ -27,10 +30,22 @@ static LONG WINAPI FakeCreateKey(HKEY root, LPCWSTR key, DWORD reserved,
     return ERROR_ACCESS_DENIED;
 }
 
-static wchar_t *FakeBackup(const PathList *user, const PathList *sys)
+static wchar_t *FakeBackup(const wchar_t *user, const wchar_t *sys)
 {
-    (void)user; (void)sys;
-    return NULL;
+    static const wchar_t name[] = L"fixture-created.txt";
+    const wchar_t *expectedUser = userWasWritten ? L"NewUserPath"
+        : missingUser ? L"" : externalUser ? L"ExternalUserPath" : L"OldUserPath";
+    const wchar_t *expectedSys = sysWasWritten ? L"NewSystemPath" : L"OldSystemPath";
+    wchar_t *copy;
+    assert(lstrcmpW(user, expectedUser) == 0);
+    assert(lstrcmpW(sys, expectedSys) == 0);
+    backups++;
+    if (!backupOK) return NULL;
+    copy = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, sizeof(name));
+    assert(copy);
+    CopyMemory(copy, name, sizeof(name));
+    writeBeforeBackup = FALSE;
+    return copy;
 }
 
 static wchar_t *FakeLatestBackup(void)
@@ -59,6 +74,25 @@ static BOOL FakeLoadBackup(const wchar_t *name, PathList *user, PathList *sys)
 #define Backup_FindLatest FakeLatestBackup
 #define Backup_Load FakeLoadBackup
 #include "../src/ui.c"
+#undef Backup_Save
+#undef Backup_FindLatest
+#undef Backup_Load
+
+LONG Reg_ReadPathForBackup(BOOL is_system, wchar_t **out)
+{
+    const wchar_t *value;
+    size_t bytes;
+    *out = NULL;
+    if (readFails) return ERROR_ACCESS_DENIED;
+    if (!is_system && missingUser && !userWasWritten) return ERROR_FILE_NOT_FOUND;
+    value = is_system ? (sysWasWritten ? L"NewSystemPath" : L"OldSystemPath")
+                      : (userWasWritten ? L"NewUserPath" : externalUser ? L"ExternalUserPath" : L"OldUserPath");
+    bytes = (wcslen(value) + 1) * sizeof(wchar_t);
+    *out = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, bytes);
+    assert(*out);
+    CopyMemory(*out, value, bytes);
+    return ERROR_SUCCESS;
+}
 
 BOOL Reg_ReadUserPath(HKEY root, wchar_t **out, DWORD *len)
 {
@@ -82,7 +116,9 @@ BOOL Reg_WriteUserPath(const wchar_t *text, DWORD bytes)
 {
     assert(lstrcmpW(text, L"NewUserPath") == 0);
     assert(bytes == sizeof(L"NewUserPath"));
+    assert(!writeBeforeBackup && backups > 0);
     userWrites++;
+    if (userOK) userWasWritten = TRUE;
     return userOK;
 }
 
@@ -90,7 +126,9 @@ BOOL Reg_WriteSystemPath(const wchar_t *text, DWORD bytes)
 {
     assert(lstrcmpW(text, L"NewSystemPath") == 0);
     assert(bytes == sizeof(L"NewSystemPath"));
+    assert(!writeBeforeBackup && backups > 0);
     sysWrites++;
+    if (sysOK) sysWasWritten = TRUE;
     return sysOK;
 }
 
@@ -111,8 +149,45 @@ static void Reset(BOOL editUser, BOOL editSys)
     if (editSys) assert(PathList_Set(&g_sysPath, 0, L"NewSystemPath"));
     g_hasSnapshot = g_app.dirty = TRUE;
     userOK = sysOK = TRUE;
-    externalUser = backupExists = backupReadable = FALSE;
+    externalUser = backupExists = backupReadable = missingUser = readFails = FALSE;
+    userWasWritten = sysWasWritten = FALSE;
+    writeBeforeBackup = backupOK = TRUE;
+    backups = 0;
     cancelAt = prompts = warnings = broadcasts = userWrites = sysWrites = closeAttempts = 0;
+}
+
+/* Use a per-process temporary directory for real backup file I/O. */
+static void TestBackupFiles(void)
+{
+    wchar_t temp[MAX_PATH], testDir[MAX_PATH], folder[MAX_PATH];
+    wchar_t *first, *second;
+    PathList *loaded = (PathList *)HeapAlloc(GetProcessHeap(), 0, 2 * sizeof(PathList));
+    assert(loaded);
+    assert(GetTempPathW(MAX_PATH, temp) > 0);
+    assert(GetTempFileNameW(temp, L"wpe", 0, testDir));
+    assert(DeleteFileW(testDir) && CreateDirectoryW(testDir, NULL));
+    assert(SetEnvironmentVariableW(L"LOCALAPPDATA", testDir));
+
+    first = Backup_Save(L"C:\\first;%SystemRoot%\\System32", L"C:\\system");
+    second = Backup_Save(L"C:\\second", L"C:\\system");
+    assert(first && second && lstrcmpW(first, second) != 0);
+    PathList_Init(&loaded[0], FALSE);
+    PathList_Init(&loaded[1], TRUE);
+    assert(Backup_Load(first, &loaded[0], &loaded[1]));
+    assert(loaded[0].count == 2 && loaded[1].count == 1);
+    assert(lstrcmpW(loaded[0].entries[0].path, L"C:\\first") == 0);
+    assert(lstrcmpW(loaded[0].entries[1].path, L"%SystemRoot%\\System32") == 0);
+    assert(Backup_Load(second, &loaded[0], &loaded[1]));
+    assert(loaded[0].count == 1 && lstrcmpW(loaded[0].entries[0].path, L"C:\\second") == 0);
+
+    assert(DeleteFileW(first) && DeleteFileW(second));
+    HeapFree(GetProcessHeap(), 0, first);
+    HeapFree(GetProcessHeap(), 0, second);
+    HeapFree(GetProcessHeap(), 0, loaded);
+    assert(swprintf_s(folder, MAX_PATH, L"%s\\WinPathEditor\\backup", testDir) > 0);
+    assert(RemoveDirectoryW(folder));
+    assert(swprintf_s(folder, MAX_PATH, L"%s\\WinPathEditor", testDir) > 0);
+    assert(RemoveDirectoryW(folder) && RemoveDirectoryW(testDir));
 }
 
 int main(void)
@@ -159,6 +234,24 @@ int main(void)
     assert(!DoSave() && g_app.dirty && userWrites == 0 &&
            lstrcmpW(g_userPath.entries[0].path, L"NewUserPath") == 0);
 
+    Reset(TRUE, FALSE);
+    g_rawUserAtLoad = PathList_Join(&g_snapshotUser);
+    assert(g_rawUserAtLoad);
+    externalUser = TRUE;
+    assert(DoSave() && backups == 1 && userWrites == 1 && prompts == 3);
+
+    Reset(TRUE, FALSE);
+    missingUser = TRUE;
+    assert(DoSave() && backups == 1 && userWrites == 1);
+
+    Reset(TRUE, TRUE);
+    readFails = TRUE;
+    assert(!DoSave() && backups == 0 && !userWrites && !sysWrites && !broadcasts && g_app.dirty);
+
+    Reset(TRUE, TRUE);
+    backupOK = FALSE;
+    assert(!DoSave() && backups == 1 && !userWrites && !sysWrites && !broadcasts && g_app.dirty);
+
     Reset(FALSE, FALSE);
     assert(DoSave() && !g_app.dirty && prompts == 0 && userWrites == 0 && sysWrites == 0);
     Reset(FALSE, FALSE);
@@ -186,6 +279,7 @@ int main(void)
     assert(lstrcmpW(g_sysPath.entries[0].path, L"RestoredSystemPath") == 0);
     assert(!userWrites && !sysWrites && !broadcasts);
 
-    puts("WinPath save, close, and restore regression tests passed.");
+    TestBackupFiles();
+    puts("WinPath save, close, restore, and backup regression tests passed.");
     return 0;
 }
