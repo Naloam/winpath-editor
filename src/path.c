@@ -1,6 +1,8 @@
 #include "path.h"
 #include <shlwapi.h>
 #include <shlobj.h>
+#define STRSAFE_NO_DEPRECATE
+#include <strsafe.h>
 
 /* ---- PathList core ---- */
 
@@ -326,78 +328,72 @@ wchar_t *PathList_Diff(const PathList *old_pl, const PathList *new_pl, const wch
 
 /* ---- Backup ---- */
 
-static void GetBackupDir(wchar_t *dir, int max_len)
+#define BACKUP_MAX_BYTES 65536
+
+static BOOL GetBackupDir(wchar_t *dir, int max_len)
 {
-    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", dir, max_len)) {
-        GetModuleFileNameW(NULL, dir, max_len);
-        wchar_t *lastslash = wcsrchr(dir, L'\\');
-        if (lastslash) *(lastslash + 1) = L'\0';
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, max_len);
+    if (!n) {
+        wchar_t *lastslash;
+        n = GetModuleFileNameW(NULL, dir, max_len);
+        if (!n || n >= (DWORD)max_len) return FALSE;
+        lastslash = wcsrchr(dir, L'\\');
+        if (!lastslash) return FALSE;
+        *lastslash = L'\0';
+    } else if (n >= (DWORD)max_len) {
+        return FALSE;
     }
-    lstrcatW(dir, L"\\WinPathEditor\\backup");
+    return SUCCEEDED(StringCchCatW(dir, max_len, L"\\WinPathEditor\\backup"));
 }
 
-wchar_t *Backup_Save(const PathList *user, const PathList *sys)
+static BOOL WriteBackupText(HANDLE file, const wchar_t *text)
 {
+    DWORD written, bytes = lstrlenW(text) * sizeof(wchar_t);
+    return !bytes || (WriteFile(file, text, bytes, &written, NULL) && written == bytes);
+}
+
+wchar_t *Backup_Save(const wchar_t *user, const wchar_t *sys)
+{
+    static const wchar_t userHeader[] = L"User PATH:\r\n";
+    static const wchar_t sysHeader[] = L"\r\n\r\nSystem PATH:\r\n";
     SYSTEMTIME st;
-    wchar_t dirname[MAX_PATH], filename[MAX_PATH], *userJoined, *sysJoined;
+    wchar_t dirname[MAX_PATH], filename[MAX_PATH], parent[MAX_PATH], *p, *result;
     HANDLE hFile;
-    DWORD written;
-    wchar_t *result;
-
-    GetLocalTime(&st);
-
-    /* Create backup directory in %LOCALAPPDATA%\WinPathEditor\backup\ */
-    GetBackupDir(dirname, MAX_PATH);
-    /* Ensure parent dirs exist. */
-    {
-        wchar_t parent[MAX_PATH];
-        lstrcpyW(parent, dirname);
-        wchar_t *p = wcsrchr(parent, L'\\');
-        if (p) { *p = L'\0'; CreateDirectoryW(parent, NULL); }
-    }
+    BOOL ok;
+    int i;
+    size_t bytes = (wcslen(user) + wcslen(sys)) * sizeof(wchar_t)
+                   + sizeof(userHeader) + sizeof(sysHeader);
+    if (bytes > BACKUP_MAX_BYTES) return NULL;
+    if (!GetBackupDir(dirname, MAX_PATH)) return NULL;
+    if (FAILED(StringCchCopyW(parent, MAX_PATH, dirname))) return NULL;
+    p = wcsrchr(parent, L'\\');
+    if (!p) return NULL;
+    *p = L'\0';
+    CreateDirectoryW(parent, NULL);
     CreateDirectoryW(dirname, NULL);
 
-    wsprintfW(filename, L"%s\\path-backup-%04d%02d%02d-%02d%02d%02d.txt",
-              dirname, st.wYear, st.wMonth, st.wDay,
-              st.wHour, st.wMinute, st.wSecond);
+    GetLocalTime(&st);
+    for (i = 0; i < 100; i++) {
+        if (FAILED(StringCchPrintfW(filename, MAX_PATH,
+            L"%s\\path-backup-%04d%02d%02d-%02d%02d%02d-%03d%02d.txt",
+            dirname, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+            st.wSecond, st.wMilliseconds, i))) return NULL;
+        hFile = CreateFileW(filename, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_FILE_EXISTS) return NULL;
+    }
+    if (i == 100) return NULL;
 
-    hFile = CreateFileW(filename, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                        FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return NULL;
-
-    userJoined = PathList_Join(user);
-    sysJoined  = PathList_Join(sys);
-
-    {
-        wchar_t hdr[64];
-        wsprintfW(hdr, L"User PATH (%d entries):\r\n", user->count);
-        WriteFile(hFile, hdr, lstrlenW(hdr) * sizeof(wchar_t), &written, NULL);
-    }
-    if (userJoined) {
-        WriteFile(hFile, userJoined, lstrlenW(userJoined) * sizeof(wchar_t), &written, NULL);
-        HeapFree(GetProcessHeap(), 0, userJoined);
-    }
-    {
-        wchar_t nl[] = L"\r\n\r\n";
-        WriteFile(hFile, nl, lstrlenW(nl) * sizeof(wchar_t), &written, NULL);
-    }
-    {
-        wchar_t hdr[64];
-        wsprintfW(hdr, L"System PATH (%d entries):\r\n", sys->count);
-        WriteFile(hFile, hdr, lstrlenW(hdr) * sizeof(wchar_t), &written, NULL);
-    }
-    if (sysJoined) {
-        WriteFile(hFile, sysJoined, lstrlenW(sysJoined) * sizeof(wchar_t), &written, NULL);
-        HeapFree(GetProcessHeap(), 0, sysJoined);
-    }
-    {
-        wchar_t nl[] = L"\r\n";
-        WriteFile(hFile, nl, lstrlenW(nl) * sizeof(wchar_t), &written, NULL);
+    ok = WriteBackupText(hFile, userHeader) && WriteBackupText(hFile, user)
+      && WriteBackupText(hFile, sysHeader) && WriteBackupText(hFile, sys)
+      && WriteBackupText(hFile, L"\r\n") && FlushFileBuffers(hFile);
+    if (!CloseHandle(hFile)) ok = FALSE;
+    if (!ok) {
+        DeleteFileW(filename);
+        return NULL;
     }
 
-    CloseHandle(hFile);
-
-    /* Return the filename (caller must free). */
     result = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (lstrlenW(filename) + 1) * sizeof(wchar_t));
     if (result) lstrcpyW(result, filename);
     return result;
@@ -410,8 +406,8 @@ wchar_t *Backup_FindLatest(void)
     wchar_t pattern[MAX_PATH], latest[MAX_PATH], backupDir[MAX_PATH];
     wchar_t *result;
 
-    GetBackupDir(backupDir, MAX_PATH);
-    wsprintfW(pattern, L"%s\\path-backup-*.txt", backupDir);
+    if (!GetBackupDir(backupDir, MAX_PATH)) return NULL;
+    if (FAILED(StringCchPrintfW(pattern, MAX_PATH, L"%s\\path-backup-*.txt", backupDir))) return NULL;
 
     latest[0] = L'\0';
     hFind = FindFirstFileW(pattern, &fd);
@@ -428,7 +424,7 @@ wchar_t *Backup_FindLatest(void)
 
     if (latest[0] == L'\0') return NULL;
 
-    wsprintfW(pattern, L"%s\\%s", backupDir, latest);
+    if (FAILED(StringCchPrintfW(pattern, MAX_PATH, L"%s\\%s", backupDir, latest))) return NULL;
 
     result = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (lstrlenW(pattern) + 1) * sizeof(wchar_t));
     if (result) lstrcpyW(result, pattern);
@@ -446,7 +442,7 @@ BOOL Backup_Load(const wchar_t *filepath, PathList *user, PathList *sys)
     if (hFile == INVALID_HANDLE_VALUE) return FALSE;
 
     size = GetFileSize(hFile, NULL);
-    if (size == 0 || size > 65536) { CloseHandle(hFile); return FALSE; }
+    if (size == 0 || size > BACKUP_MAX_BYTES) { CloseHandle(hFile); return FALSE; }
 
     buf = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, size + 2);
     if (!buf) { CloseHandle(hFile); return FALSE; }

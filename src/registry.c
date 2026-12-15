@@ -5,43 +5,47 @@
 #define ENV_SYS_PATH_KEY    L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
 #define ENV_PATH_VALUE      L"Path"
 
-static BOOL ReadRegValue(HKEY root, const wchar_t *subkey, const wchar_t *value,
+static LONG ReadRegValue(HKEY root, const wchar_t *subkey, const wchar_t *value,
                          wchar_t **out, DWORD *out_len)
 {
     HKEY hKey;
     DWORD type, size = 0;
     LONG rc;
 
+    *out = NULL;
+    if (out_len) *out_len = 0;
     rc = RegOpenKeyExW(root, subkey, 0, KEY_READ, &hKey);
-    if (rc != ERROR_SUCCESS)
-        return FALSE;
+    if (rc != ERROR_SUCCESS) return rc;
 
-    /* Query size first. */
     rc = RegQueryValueExW(hKey, value, NULL, &type, NULL, &size);
-    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
-        RegCloseKey(hKey);
-        return FALSE;
+    if (rc != ERROR_SUCCESS) goto done;
+    if (type != REG_SZ && type != REG_EXPAND_SZ) {
+        rc = ERROR_INVALID_DATATYPE;
+        goto done;
     }
 
-    *out = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, size + 2);
+    *out = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size + sizeof(wchar_t));
     if (!*out) {
-        RegCloseKey(hKey);
-        return FALSE;
+        rc = ERROR_NOT_ENOUGH_MEMORY;
+        goto done;
     }
 
     rc = RegQueryValueExW(hKey, value, NULL, &type, (LPBYTE)*out, &size);
-    RegCloseKey(hKey);
-
+    if (rc == ERROR_SUCCESS && (type != REG_SZ && type != REG_EXPAND_SZ))
+        rc = ERROR_INVALID_DATATYPE;
+    if (rc == ERROR_SUCCESS && size % sizeof(wchar_t) != 0)
+        rc = ERROR_INVALID_DATA;
     if (rc != ERROR_SUCCESS) {
         HeapFree(GetProcessHeap(), 0, *out);
         *out = NULL;
-        return FALSE;
+        goto done;
     }
 
-    /* Ensure null termination. */
-    (*out)[size / 2] = L'\0';
+    (*out)[size / sizeof(wchar_t)] = L'\0';
     if (out_len) *out_len = size;
-    return TRUE;
+done:
+    RegCloseKey(hKey);
+    return rc;
 }
 
 static BOOL WriteRegValue(HKEY root, const wchar_t *subkey, const wchar_t *value,
@@ -73,12 +77,19 @@ static BOOL WriteRegValue(HKEY root, const wchar_t *subkey, const wchar_t *value
 
 BOOL Reg_ReadUserPath(HKEY root, wchar_t **out, DWORD *out_len)
 {
-    return ReadRegValue(root, ENV_USER_PATH_KEY, ENV_PATH_VALUE, out, out_len);
+    return ReadRegValue(root, ENV_USER_PATH_KEY, ENV_PATH_VALUE, out, out_len) == ERROR_SUCCESS;
 }
 
 BOOL Reg_ReadSystemPath(wchar_t **out, DWORD *out_len)
 {
-    return ReadRegValue(HKEY_LOCAL_MACHINE, ENV_SYS_PATH_KEY, ENV_PATH_VALUE, out, out_len);
+    return ReadRegValue(HKEY_LOCAL_MACHINE, ENV_SYS_PATH_KEY, ENV_PATH_VALUE, out, out_len) == ERROR_SUCCESS;
+}
+
+LONG Reg_ReadPathForBackup(BOOL is_system, wchar_t **out)
+{
+    return ReadRegValue(is_system ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER,
+                        is_system ? ENV_SYS_PATH_KEY : ENV_USER_PATH_KEY,
+                        ENV_PATH_VALUE, out, NULL);
 }
 
 BOOL Reg_WriteUserPath(const wchar_t *value, DWORD len_bytes)

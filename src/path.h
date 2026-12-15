@@ -60,8 +60,8 @@ int PathList_RemoveDuplicates(PathList *pl);
 /* Compute diff between old and new PathLists. Returns a heap-allocated string. Caller must free. */
 wchar_t *PathList_Diff(const PathList *old_pl, const PathList *new_pl, const wchar_t *label);
 
-/* Backup current PATH lists to a timestamped file in backup/ dir. Returns filename or NULL. */
-wchar_t *Backup_Save(const PathList *user, const PathList *sys);
+/* Back up current PATH text. Returns a heap-allocated filename only on success. */
+wchar_t *Backup_Save(const wchar_t *user, const wchar_t *sys);
 
 /* Find the most recent backup file. Returns filename or NULL (caller must free). */
 wchar_t *Backup_FindLatest(void);

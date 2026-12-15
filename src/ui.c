@@ -391,14 +391,26 @@ static BOOL DoSave(void)
 
     if (rc != IDOK) return FALSE;
 
-    /* Auto-backup before saving. */
-    backupFile = Backup_Save(&g_userPath, &g_sysPath);
-    if (backupFile) {
-        /* Show brief notification. */
-        wchar_t msg[MAX_PATH + 64];
-        wsprintfW(msg, L"Backup saved to:\n%s", backupFile);
-        /* Non-blocking: just update status bar. */
-        SetWindowTextW(g_app.hStatus, msg);
+    /* Capture live values after all prompts, not the edited lists (or the
+       earlier snapshots, which may predate an external change). */
+    {
+        wchar_t *currentUser = NULL, *currentSys = NULL;
+        LONG userRead = Reg_ReadPathForBackup(FALSE, &currentUser);
+        LONG sysRead = Reg_ReadPathForBackup(TRUE, &currentSys);
+
+        backupFile = NULL;
+        if ((userRead == ERROR_SUCCESS || userRead == ERROR_FILE_NOT_FOUND) &&
+            (sysRead == ERROR_SUCCESS || sysRead == ERROR_FILE_NOT_FOUND))
+            backupFile = Backup_Save(currentUser ? currentUser : L"",
+                                     currentSys ? currentSys : L"");
+        if (currentUser) HeapFree(GetProcessHeap(), 0, currentUser);
+        if (currentSys) HeapFree(GetProcessHeap(), 0, currentSys);
+        if (!backupFile) {
+            MessageBoxW(g_app.hMain,
+                L"Couldn't back up the current PATH. No changes were written.",
+                L"WinPath Editor", MB_OK | MB_ICONWARNING);
+            return FALSE;
+        }
         HeapFree(GetProcessHeap(), 0, backupFile);
     }
 
