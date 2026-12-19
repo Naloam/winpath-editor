@@ -180,6 +180,38 @@ static void TestBackupFiles(void)
     assert(Backup_Load(second, &loaded[0], &loaded[1]));
     assert(loaded[0].count == 1 && lstrcmpW(loaded[0].entries[0].path, L"C:\\second") == 0);
 
+    {
+        static const wchar_t incomplete[] = L"User PATH:\r\nC:\\changed\r\n\r\n";
+        static const wchar_t legacy[] =
+            L"\xFEFF" L"User PATH (1 entries):\r\nC:\\legacy\r\n\r\nSystem PATH (0 entries):\r\n";
+        const wchar_t *samples[] = {incomplete, legacy, legacy};
+        const DWORD sizes[] = {
+            sizeof(incomplete) - sizeof(wchar_t),
+            sizeof(legacy) - sizeof(wchar_t) - 1,
+            sizeof(legacy) - sizeof(wchar_t)
+        };
+        wchar_t file[MAX_PATH];
+        unsigned int i;
+        assert(GetTempFileNameW(testDir, L"wpe", 0, file));
+        for (i = 0; i < ARRAYSIZE(samples); i++) {
+            DWORD written;
+            HANDLE h = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            assert(h != INVALID_HANDLE_VALUE);
+            assert(WriteFile(h, samples[i], sizes[i], &written, NULL) && written == sizes[i]);
+            assert(CloseHandle(h));
+            if (i < 2) {
+                assert(!Backup_Load(file, &loaded[0], &loaded[1]));
+                assert(loaded[0].count == 1 && lstrcmpW(loaded[0].entries[0].path, L"C:\\second") == 0);
+                assert(loaded[1].count == 1 && lstrcmpW(loaded[1].entries[0].path, L"C:\\system") == 0);
+            } else {
+                assert(Backup_Load(file, &loaded[0], &loaded[1]));
+                assert(loaded[0].count == 1 && lstrcmpW(loaded[0].entries[0].path, L"C:\\legacy") == 0);
+                assert(loaded[1].count == 0);
+            }
+        }
+        assert(DeleteFileW(file));
+    }
+
     assert(DeleteFileW(first) && DeleteFileW(second));
     HeapFree(GetProcessHeap(), 0, first);
     HeapFree(GetProcessHeap(), 0, second);
