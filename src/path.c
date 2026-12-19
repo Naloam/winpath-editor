@@ -431,61 +431,69 @@ wchar_t *Backup_FindLatest(void)
     return result;
 }
 
+static wchar_t *BackupSectionBody(wchar_t *line, const wchar_t *label)
+{
+    size_t labelLen = wcslen(label);
+    if (wcsncmp(line, label, labelLen) != 0) return NULL;
+    line += labelLen;
+
+    /* Older backups wrote the entry count in the heading. */
+    if (wcsncmp(line, L" (", 2) == 0) {
+        line += 2;
+        if (*line < L'0' || *line > L'9') return NULL;
+        do { line++; } while (*line >= L'0' && *line <= L'9');
+        if (wcsncmp(line, L" entries)", 9) != 0) return NULL;
+        line += 9;
+    }
+    return wcsncmp(line, L":\r\n", 3) == 0 ? line + 3 : NULL;
+}
+
 BOOL Backup_Load(const wchar_t *filepath, PathList *user, PathList *sys)
 {
     HANDLE hFile;
     DWORD size, read;
-    wchar_t *buf, *p, *userStart, *sysStart;
+    wchar_t *buf, *p, *userStart, *userEnd, *sysStart, *end;
+    BOOL ok = FALSE;
 
     hFile = CreateFileW(filepath, GENERIC_READ, FILE_SHARE_READ, NULL,
                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) return FALSE;
 
     size = GetFileSize(hFile, NULL);
-    if (size == 0 || size > BACKUP_MAX_BYTES) { CloseHandle(hFile); return FALSE; }
+    if (size == 0 || size > BACKUP_MAX_BYTES || size % sizeof(wchar_t) != 0) {
+        CloseHandle(hFile);
+        return FALSE;
+    }
 
-    buf = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, size + 2);
+    buf = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, size + sizeof(wchar_t));
     if (!buf) { CloseHandle(hFile); return FALSE; }
 
-    ReadFile(hFile, buf, size, &read, NULL);
+    ok = ReadFile(hFile, buf, size, &read, NULL) && read == size;
     CloseHandle(hFile);
-    buf[read / 2] = L'\0';
+    if (!ok) goto done;
+    ok = FALSE;
+    if (wmemchr(buf, L'\0', size / sizeof(wchar_t))) goto done;
+    buf[size / sizeof(wchar_t)] = L'\0';
 
-    /* Skip BOM if present. */
-    p = buf;
-    if (*p == 0xFEFF) p++;
+    p = buf + (*buf == 0xFEFF);
+    userStart = BackupSectionBody(p, L"User PATH");
+    if (!userStart) goto done;
+    userEnd = wcsstr(userStart, L"\r\n\r\n");
+    if (!userEnd) goto done;
+    sysStart = BackupSectionBody(userEnd + 4, L"System PATH");
+    if (!sysStart) goto done;
 
-    /* Find "User PATH" line, then the path data after the colon+newline. */
-    userStart = wcsstr(p, L"User PATH");
-    if (userStart) {
-        userStart = wcschr(userStart, L'\n');
-        if (userStart) {
-            userStart++;
-            /* Find end of line (the path data ends at \r\n\r\n). */
-            wchar_t *userEnd = wcsstr(userStart, L"\r\n\r\n");
-            if (userEnd) {
-                *userEnd = L'\0';
-                PathList_Parse(user, userStart);
-                *userEnd = L'\r';
-            }
-        }
-    }
+    *userEnd = L'\0';
+    end = sysStart + wcslen(sysStart);
+    while (end > sysStart && (end[-1] == L'\r' || end[-1] == L'\n')) *--end = L'\0';
 
-    /* Find "System PATH" line. */
-    sysStart = wcsstr(p, L"System PATH");
-    if (sysStart) {
-        sysStart = wcschr(sysStart, L'\n');
-        if (sysStart) {
-            sysStart++;
-            /* Path data goes to end of file. */
-            /* Trim trailing whitespace. */
-            int len = lstrlenW(sysStart);
-            while (len > 0 && (sysStart[len-1] == L'\r' || sysStart[len-1] == L'\n'))
-                sysStart[--len] = L'\0';
-            PathList_Parse(sys, sysStart);
-        }
-    }
+    /* Validate both sections before changing either list. */
+    if (wcspbrk(userStart, L"\r\n") || wcspbrk(sysStart, L"\r\n")) goto done;
+    PathList_Parse(user, userStart);
+    PathList_Parse(sys, sysStart);
+    ok = TRUE;
 
+done:
     HeapFree(GetProcessHeap(), 0, buf);
-    return TRUE;
+    return ok;
 }
