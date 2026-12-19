@@ -472,7 +472,9 @@ BOOL Backup_Load(const wchar_t *filepath, PathList *user, PathList *sys)
     CloseHandle(hFile);
     if (!ok) goto done;
     ok = FALSE;
-    if (wmemchr(buf, L'\0', size / sizeof(wchar_t))) goto done;
+    for (p = buf; p < buf + size / sizeof(wchar_t); p++) {
+        if (*p == L'\0') goto done;
+    }
     buf[size / sizeof(wchar_t)] = L'\0';
 
     p = buf + (*buf == 0xFEFF);
@@ -488,7 +490,8 @@ BOOL Backup_Load(const wchar_t *filepath, PathList *user, PathList *sys)
     while (end > sysStart && (end[-1] == L'\r' || end[-1] == L'\n')) *--end = L'\0';
 
     /* Validate both sections before changing either list. */
-    if (wcspbrk(userStart, L"\r\n") || wcspbrk(sysStart, L"\r\n")) goto done;
+    if (wcschr(userStart, L'\r') || wcschr(userStart, L'\n') ||
+        wcschr(sysStart, L'\r') || wcschr(sysStart, L'\n')) goto done;
     PathList_Parse(user, userStart);
     PathList_Parse(sys, sysStart);
     ok = TRUE;
