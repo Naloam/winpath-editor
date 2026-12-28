@@ -222,6 +222,44 @@ static void TestBackupFiles(void)
     assert(RemoveDirectoryW(folder) && RemoveDirectoryW(testDir));
 }
 
+
+/* Process-local fixture variables only; never change the real PATH. */
+static void TestExpansionBounds(void)
+{
+    static const wchar_t longName[] = L"WINPATH_EDITOR_TEST_LONG";
+    static const wchar_t shortName[] = L"WINPATH_EDITOR_TEST_SHORT";
+    wchar_t longValue[PATH_MAX_LEN + 65];
+    PathList *list = (PathList *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(PathList));
+    wchar_t *joined;
+    assert(list);
+    wmemset(longValue, L'A', PATH_MAX_LEN + 64);
+    longValue[PATH_MAX_LEN + 64] = L'\0';
+    assert(SetEnvironmentVariableW(longName, longValue));
+    assert(SetEnvironmentVariableW(shortName, L"C:\\WinPathEditorFixture"));
+    PathList_Init(list, FALSE);
+    assert(PathList_Add(list, L"%WINPATH_EDITOR_TEST_SHORT%"));
+    assert(PathList_Add(list, L"%WINPATH_EDITOR_TEST_LONG%\\A"));
+    assert(PathList_Add(list, L"%WINPATH_EDITOR_TEST_LONG%\\B"));
+    assert(PathList_Add(list, L"c:\\WinPathEditorFixture\\"));
+    /* Confirm Windows really reports insufficient buffer space. */
+    assert(ExpandEnvironmentStringsW(list->entries[1].path, NULL, 0) > PATH_MAX_LEN);
+    PathList_Validate(list);
+    assert(lstrcmpW(list->entries[0].expanded, L"C:\\WinPathEditorFixture") == 0);
+    assert(list->entries[1].expanded[0] == L'\0');
+    assert(list->entries[2].expanded[0] == L'\0');
+    assert(list->entries[1].status == PST_HAS_ENVVAR);
+    assert(list->entries[2].status == PST_HAS_ENVVAR);
+    assert(PathList_MarkDuplicates(list) == 1);
+    assert(list->entries[3].status & PST_DUPLICATE);
+    assert(PathList_RemoveDuplicates(list) == 1);
+    joined = PathList_Join(list);
+    assert(joined && lstrcmpW(joined, L"%WINPATH_EDITOR_TEST_SHORT%;%WINPATH_EDITOR_TEST_LONG%\\A;%WINPATH_EDITOR_TEST_LONG%\\B") == 0);
+    HeapFree(GetProcessHeap(), 0, joined);
+    HeapFree(GetProcessHeap(), 0, list);
+    assert(SetEnvironmentVariableW(longName, NULL));
+    assert(SetEnvironmentVariableW(shortName, NULL));
+}
+
 int main(void)
 {
     Reset(TRUE, FALSE);
@@ -312,6 +350,7 @@ int main(void)
     assert(!userWrites && !sysWrites && !broadcasts);
 
     TestBackupFiles();
-    puts("WinPath save, close, restore, and backup regression tests passed.");
+    TestExpansionBounds();
+    puts("WinPath save, close, restore, backup and expansion regression tests passed.");
     return 0;
 }
