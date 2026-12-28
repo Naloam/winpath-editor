@@ -59,6 +59,21 @@ static void TrimTrailingSlash(wchar_t *buf, int len)
     }
 }
 
+/* Expand only when the complete result fits. Windows returns the required
+   size (including the terminator) when the destination is too small. */
+static BOOL ExpandPath(const wchar_t *src, wchar_t *dst, DWORD capacity)
+{
+    DWORD written;
+    if (!wcschr(src, L'%'))
+        return SUCCEEDED(StringCchCopyW(dst, capacity, src));
+    written = ExpandEnvironmentStringsW(src, dst, capacity);
+    if (written == 0 || written > capacity) {
+        dst[0] = L'\0';
+        return FALSE;
+    }
+    return TRUE;
+}
+
 void PathList_Validate(PathList *pl)
 {
     int i;
@@ -70,11 +85,13 @@ void PathList_Validate(PathList *pl)
         pe->status = 0;
 
         /* Check if it contains environment variables. */
-        if (wcschr(pe->path, L'%')) {
+        if (wcschr(pe->path, L'%'))
             pe->status |= PST_HAS_ENVVAR;
-            ExpandEnvironmentStringsW(pe->path, expanded, PATH_MAX_LEN);
-        } else {
-            lstrcpyW(expanded, pe->path);
+        if (!ExpandPath(pe->path, expanded, PATH_MAX_LEN)) {
+            /* The existing unknown status is safer than a false missing path.
+               Never pass an incomplete result to filesystem checks. */
+            pe->expanded[0] = L'\0';
+            continue;
         }
         lstrcpyW(pe->expanded, expanded);
 
@@ -181,15 +198,12 @@ BOOL PathList_Set(PathList *pl, int index, const wchar_t *path)
 /* ---- Normalized dedup ---- */
 
 /* Normalize a path for comparison: expand env vars, trim slash, lowercase. */
-static void NormalizePath(const wchar_t *src, wchar_t *dst, int dst_size)
+static BOOL NormalizePath(const wchar_t *src, wchar_t *dst, int dst_size)
 {
     wchar_t tmp[PATH_MAX_LEN];
 
-    /* Expand env vars. */
-    if (wcschr(src, L'%'))
-        ExpandEnvironmentStringsW(src, tmp, PATH_MAX_LEN);
-    else
-        lstrcpyW(tmp, src);
+    if (!ExpandPath(src, tmp, PATH_MAX_LEN))
+        return FALSE;
 
     /* Remove surrounding quotes. */
     {
@@ -209,8 +223,7 @@ static void NormalizePath(const wchar_t *src, wchar_t *dst, int dst_size)
     /* Lowercase. */
     CharLowerW(tmp);
 
-    lstrcpyW(dst, tmp);
-    (void)dst_size;
+    return SUCCEEDED(StringCchCopyW(dst, dst_size, tmp));
 }
 
 int PathList_MarkDuplicates(PathList *pl)
@@ -225,11 +238,13 @@ int PathList_MarkDuplicates(PathList *pl)
     for (i = 0; i < pl->count; i++) {
         if (pl->entries[i].status & PST_DUPLICATE)
             continue;
-        NormalizePath(pl->entries[i].path, norm_i, PATH_MAX_LEN);
+        if (!NormalizePath(pl->entries[i].path, norm_i, PATH_MAX_LEN))
+            continue;
         for (j = i + 1; j < pl->count; j++) {
             if (pl->entries[j].status & PST_DUPLICATE)
                 continue;
-            NormalizePath(pl->entries[j].path, norm_j, PATH_MAX_LEN);
+            if (!NormalizePath(pl->entries[j].path, norm_j, PATH_MAX_LEN))
+                continue;
             if (lstrcmpiW(norm_i, norm_j) == 0) {
                 pl->entries[j].status |= PST_DUPLICATE;
                 count++;
