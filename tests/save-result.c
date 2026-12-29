@@ -11,6 +11,7 @@ static BOOL userOK, sysOK;
 static BOOL externalUser, backupExists, backupReadable, backupOK, missingUser, readFails;
 static BOOL writeBeforeBackup, userWasWritten, sysWasWritten;
 static int backups;
+static const wchar_t *rawUserFixture, *rawSysFixture;
 
 static int WINAPI FakeMessageBox(HWND owner, LPCWSTR text, LPCWSTR title, UINT flags)
 {
@@ -87,6 +88,8 @@ LONG Reg_ReadPathForBackup(BOOL is_system, wchar_t **out)
     if (!is_system && missingUser && !userWasWritten) return ERROR_FILE_NOT_FOUND;
     value = is_system ? (sysWasWritten ? L"NewSystemPath" : L"OldSystemPath")
                       : (userWasWritten ? L"NewUserPath" : externalUser ? L"ExternalUserPath" : L"OldUserPath");
+    if (is_system && rawSysFixture) value = rawSysFixture;
+    if (!is_system && rawUserFixture) value = rawUserFixture;
     bytes = (wcslen(value) + 1) * sizeof(wchar_t);
     *out = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, bytes);
     assert(*out);
@@ -150,6 +153,7 @@ static void Reset(BOOL editUser, BOOL editSys)
     g_hasSnapshot = g_app.dirty = TRUE;
     userOK = sysOK = TRUE;
     externalUser = backupExists = backupReadable = missingUser = readFails = FALSE;
+    rawUserFixture = rawSysFixture = NULL;
     userWasWritten = sysWasWritten = FALSE;
     writeBeforeBackup = backupOK = TRUE;
     backups = 0;
@@ -212,6 +216,20 @@ static void TestBackupFiles(void)
         assert(DeleteFileW(file));
     }
 
+    {
+        wchar_t tooLong[PATH_MAX_LEN + 1], *oversized;
+        wmemset(tooLong, L'A', PATH_MAX_LEN);
+        tooLong[PATH_MAX_LEN] = L'\0';
+        oversized = Backup_Save(L"C:\\changed", tooLong);
+        assert(oversized);
+        assert(!Backup_Load(oversized, &loaded[0], &loaded[1]));
+        /* Neither list may have changed when the second section is too large. */
+        assert(loaded[0].count == 1 && lstrcmpW(loaded[0].entries[0].path, L"C:\\legacy") == 0);
+        assert(loaded[1].count == 0);
+        assert(DeleteFileW(oversized));
+        HeapFree(GetProcessHeap(), 0, oversized);
+    }
+
     assert(DeleteFileW(first) && DeleteFileW(second));
     HeapFree(GetProcessHeap(), 0, first);
     HeapFree(GetProcessHeap(), 0, second);
@@ -258,6 +276,52 @@ static void TestExpansionBounds(void)
     HeapFree(GetProcessHeap(), 0, list);
     assert(SetEnvironmentVariableW(longName, NULL));
     assert(SetEnvironmentVariableW(shortName, NULL));
+}
+
+static void TestLoadCapacity(void)
+{
+    wchar_t tooLong[PATH_MAX_LEN + 1], many[2 * (PATH_MAX_ENTRIES + 1) + 1];
+    int i;
+    PathList *list = (PathList *)HeapAlloc(GetProcessHeap(), 0, sizeof(PathList));
+    assert(list);
+    PathList_Init(list, FALSE);
+    assert(PathList_Add(list, L"Original"));
+    wmemset(tooLong, L'A', PATH_MAX_LEN);
+    tooLong[PATH_MAX_LEN] = L'\0';
+    assert(!PathList_Parse(list, tooLong));
+    assert(list->count == 1 && lstrcmpW(list->entries[0].path, L"Original") == 0);
+    tooLong[PATH_MAX_LEN - 1] = L'\0';
+    assert(PathList_Parse(list, tooLong) && list->count == 1);
+    assert(lstrlenW(list->entries[0].path) == PATH_MAX_LEN - 1);
+    for (i = 0; i < PATH_MAX_ENTRIES + 1; i++) {
+        many[2 * i] = L'A';
+        many[2 * i + 1] = L';';
+    }
+    many[2 * (PATH_MAX_ENTRIES + 1)] = L'\0';
+    assert(!PathList_Parse(list, many));
+    assert(list->count == 1 && lstrlenW(list->entries[0].path) == PATH_MAX_LEN - 1);
+    many[2 * PATH_MAX_ENTRIES] = L'\0';
+    assert(PathList_Parse(list, many) && list->count == PATH_MAX_ENTRIES);
+    assert(PathList_Parse(list, L";; \t;A; B ;") && list->count == 2);
+    HeapFree(GetProcessHeap(), 0, list);
+
+    /* Simulate a bad system PATH at startup; never use the real registry. */
+    Reset(FALSE, FALSE);
+    rawUserFixture = L"ChangedUserPath";
+    rawSysFixture = tooLong;
+    tooLong[PATH_MAX_LEN - 1] = L'A';
+    assert(!DoRefresh());
+    assert(lstrcmpW(g_userPath.entries[0].path, L"OldUserPath") == 0);
+    assert(lstrcmpW(g_sysPath.entries[0].path, L"OldSystemPath") == 0);
+    assert(prompts == 1 && !userWrites && !sysWrites && !broadcasts);
+
+    Reset(FALSE, FALSE);
+    readFails = TRUE;
+    assert(!DoRefresh() && prompts == 1 && !userWrites && !sysWrites);
+    Reset(FALSE, FALSE);
+    missingUser = TRUE;
+    assert(DoRefresh() && g_userPath.count == 0 && g_sysPath.count == 1);
+    assert(!userWrites && !sysWrites);
 }
 
 int main(void)
@@ -351,6 +415,7 @@ int main(void)
 
     TestBackupFiles();
     TestExpansionBounds();
+    TestLoadCapacity();
     puts("WinPath save, close, restore, backup and expansion regression tests passed.");
     return 0;
 }

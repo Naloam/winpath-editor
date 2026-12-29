@@ -13,13 +13,38 @@ void PathList_Init(PathList *pl, BOOL is_system)
     ZeroMemory(pl->entries, sizeof(pl->entries));
 }
 
-void PathList_Parse(PathList *pl, const wchar_t *raw)
+/* The editor cannot represent longer segments or more than PATH_MAX_ENTRIES.
+   Check the entire input before any parse can silently discard data. */
+BOOL PathList_CanParse(const wchar_t *raw)
+{
+    const wchar_t *p = raw;
+    int count = 0;
+    if (!p) return TRUE;
+
+    while (*p) {
+        const wchar_t *start;
+        size_t len;
+        while (*p == L';') p++;
+        if (!*p) break;
+        start = p;
+        while (*p && *p != L';') p++;
+        len = (size_t)(p - start);
+        if (len >= PATH_MAX_LEN) return FALSE;
+        while (len > 0 && (start[len - 1] == L' ' || start[len - 1] == L'\t'))
+            len--;
+        if (len > 0 && ++count > PATH_MAX_ENTRIES) return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL PathList_Parse(PathList *pl, const wchar_t *raw)
 {
     const wchar_t *p = raw;
 
+    if (!PathList_CanParse(raw)) return FALSE;
     pl->count = 0;
     if (!raw || !*raw)
-        return;
+        return TRUE;
 
     while (*p && pl->count < PATH_MAX_ENTRIES) {
         while (*p == L';') p++;
@@ -42,6 +67,7 @@ void PathList_Parse(PathList *pl, const wchar_t *raw)
             }
         }
     }
+    return TRUE;
 }
 
 /* Check if a path is a UNC/network path. */
@@ -507,6 +533,7 @@ BOOL Backup_Load(const wchar_t *filepath, PathList *user, PathList *sys)
     /* Validate both sections before changing either list. */
     if (wcschr(userStart, L'\r') || wcschr(userStart, L'\n') ||
         wcschr(sysStart, L'\r') || wcschr(sysStart, L'\n')) goto done;
+    if (!PathList_CanParse(userStart) || !PathList_CanParse(sysStart)) goto done;
     PathList_Parse(user, userStart);
     PathList_Parse(sys, sysStart);
     ok = TRUE;
