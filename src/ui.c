@@ -199,27 +199,41 @@ static void DoMoveDown(PathList *pl, HWND hList)
     ListView_SetItemState(hList, sel + 1, LVIS_SELECTED | LVIS_FOCUSED, 0xFFFF);
 }
 
-static void DoRefresh(void)
+static BOOL DoRefresh(void)
 {
-    wchar_t *raw = NULL;
-    DWORD len = 0;
+    wchar_t *user = NULL, *sys = NULL;
+    LONG userRead = Reg_ReadPathForBackup(FALSE, &user);
+    LONG sysRead = Reg_ReadPathForBackup(TRUE, &sys);
+    BOOL ok = FALSE;
 
-    if (Reg_ReadUserPath(HKEY_CURRENT_USER, &raw, &len)) {
-        PathList_Parse(&g_userPath, raw);
-        HeapFree(GetProcessHeap(), 0, raw);
+    /* A missing PATH is an empty list; other read errors are not. */
+    if ((userRead != ERROR_SUCCESS && userRead != ERROR_FILE_NOT_FOUND) ||
+        (sysRead != ERROR_SUCCESS && sysRead != ERROR_FILE_NOT_FOUND)) {
+        MessageBoxW(g_app.hMain,
+            L"Couldn't read both PATH values completely. No changes were written.",
+            L"WinPath Editor", MB_OK | MB_ICONERROR);
+        goto done;
     }
+    if (!PathList_CanParse(user) || !PathList_CanParse(sys)) {
+        MessageBoxW(g_app.hMain,
+            L"A PATH exceeds the editor's entry count or entry length limit. "
+            L"To avoid losing entries, the editor cannot open it. No changes were written.",
+            L"WinPath Editor", MB_OK | MB_ICONERROR);
+        goto done;
+    }
+    PathList_Parse(&g_userPath, user);
+    PathList_Parse(&g_sysPath, sys);
     PathList_Validate(&g_userPath);
-
-    raw = NULL;
-    if (Reg_ReadSystemPath(&raw, &len)) {
-        PathList_Parse(&g_sysPath, raw);
-        HeapFree(GetProcessHeap(), 0, raw);
-    }
     PathList_Validate(&g_sysPath);
 
     g_app.dirty = FALSE;
     g_hasUndo = FALSE;
     UI_RefreshLists();
+    ok = TRUE;
+done:
+    if (user) HeapFree(GetProcessHeap(), 0, user);
+    if (sys) HeapFree(GetProcessHeap(), 0, sys);
+    return ok;
 }
 
 /* Forward declaration for edit subclass. */
@@ -773,7 +787,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE:
         UI_CreateControls(hwnd, g_app.hInst);
-        DoRefresh();
+        if (!DoRefresh()) return -1;
         SaveSnapshot();
         return 0;
 

@@ -29,8 +29,11 @@ typedef struct {
 /* Initialize a PathList. */
 void PathList_Init(PathList *pl, BOOL is_system);
 
-/* Parse a semicolon-delimited PATH string into a PathList. */
-void PathList_Parse(PathList *pl, const wchar_t *raw);
+/* Check whether a raw PATH fits the editor without dropping oversized entries. */
+BOOL PathList_CanParse(const wchar_t *raw);
+
+/* Parse a PATH string; on capacity failure, return FALSE and leave the list unchanged. */
+BOOL PathList_Parse(PathList *pl, const wchar_t *raw);
 
 /* Re-check existence, expand env vars, detect status flags. */
 void PathList_Validate(PathList *pl);
