@@ -11,13 +11,17 @@ static BOOL userOK, sysOK;
 static BOOL externalUser, backupExists, backupReadable, backupOK, missingUser, readFails;
 static BOOL writeBeforeBackup, userWasWritten, sysWasWritten;
 static int backups;
-static BOOL failDiff, previewSeen;
+static BOOL failDiff, previewSeen, changeDuringPreview;
+static int externalWarnings;
 static const wchar_t *expectedPreviewPath;
 static const wchar_t *rawUserFixture, *rawSysFixture;
 
 static int WINAPI FakeMessageBox(HWND owner, LPCWSTR text, LPCWSTR title, UINT flags)
 {
-    (void)owner; (void)title;
+    (void)owner;
+    if (lstrcmpW(title, L"External Changes Detected") == 0) externalWarnings++;
+    if (changeDuringPreview && flags == (MB_OKCANCEL | MB_ICONINFORMATION))
+        externalUser = TRUE;
     if (expectedPreviewPath && flags == (MB_OKCANCEL | MB_ICONINFORMATION)) {
         assert(wcsstr(text, expectedPreviewPath));
         assert(wcsstr(text, L"Proceed with save?"));
@@ -160,6 +164,9 @@ static void Reset(BOOL editUser, BOOL editSys)
     PathList_Init(&g_snapshotSys, TRUE);
     assert(PathList_Add(&g_snapshotUser, L"OldUserPath"));
     assert(PathList_Add(&g_snapshotSys, L"OldSystemPath"));
+    g_rawUserAtLoad = PathList_Join(&g_snapshotUser);
+    g_rawSysAtLoad = PathList_Join(&g_snapshotSys);
+    assert(g_rawUserAtLoad && g_rawSysAtLoad);
     CopyMemory(&g_userPath, &g_snapshotUser, sizeof(PathList));
     CopyMemory(&g_sysPath, &g_snapshotSys, sizeof(PathList));
     if (editUser) assert(PathList_Set(&g_userPath, 0, L"NewUserPath"));
@@ -168,7 +175,8 @@ static void Reset(BOOL editUser, BOOL editSys)
     userOK = sysOK = TRUE;
     externalUser = backupExists = backupReadable = missingUser = readFails = FALSE;
     rawUserFixture = rawSysFixture = NULL;
-    failDiff = previewSeen = FALSE;
+    failDiff = previewSeen = changeDuringPreview = FALSE;
+    externalWarnings = 0;
     expectedPreviewPath = NULL;
     userWasWritten = sysWasWritten = FALSE;
     writeBeforeBackup = backupOK = TRUE;
@@ -363,6 +371,10 @@ static void TestLongDiff(void)
     assert(lstrlenW(diff) > 4096);
     HeapFree(GetProcessHeap(), 0, diff);
 
+    HeapFree(GetProcessHeap(), 0, g_rawUserAtLoad);
+    g_rawUserAtLoad = PathList_Join(&g_snapshotUser);
+    assert(g_rawUserAtLoad);
+    rawUserFixture = g_rawUserAtLoad;
     expectedPreviewPath = c;
     cancelAt = 1;
     assert(!DoSave() && previewSeen && g_app.dirty);
@@ -373,6 +385,54 @@ static void TestLongDiff(void)
     failDiff = TRUE;
     assert(!DoSave() && g_app.dirty && prompts == 1);
     assert(!userWrites && !sysWrites && !backups && !broadcasts);
+}
+
+static void TestExternalChanges(void)
+{
+    /* A missing value at load is distinct from an empty/present value. */
+    Reset(FALSE, FALSE);
+    missingUser = TRUE;
+    assert(DoRefresh());
+    assert(g_rawUserAtLoad == NULL);
+    assert(PathList_Add(&g_userPath, L"NewUserPath"));
+    g_app.dirty = TRUE;
+    missingUser = FALSE;
+    externalUser = TRUE;
+    cancelAt = 1;
+    assert(!DoSave() && externalWarnings == 1 && g_app.dirty);
+    assert(!backups && !userWrites && !sysWrites && !broadcasts);
+
+    /* An external deletion also requires explicit overwrite approval. */
+    Reset(FALSE, FALSE);
+    assert(DoRefresh());
+    assert(g_rawUserAtLoad && lstrcmpW(g_rawUserAtLoad, L"OldUserPath") == 0);
+    assert(PathList_Set(&g_userPath, 0, L"NewUserPath"));
+    g_app.dirty = TRUE;
+    missingUser = TRUE;
+    cancelAt = 1;
+    assert(!DoSave() && externalWarnings == 1 && g_app.dirty);
+    assert(!backups && !userWrites && !sysWrites && !broadcasts);
+
+    /* Do not overwrite changes that arrive while the save preview is open. */
+    Reset(TRUE, FALSE);
+    changeDuringPreview = TRUE;
+    assert(!DoSave() && g_app.dirty && externalWarnings == 0);
+    assert(!backups && !userWrites && !sysWrites && !broadcasts);
+
+    /* A change to an unedited PATH does not prevent saving the edited list;
+       the backup still captures the live external value. */
+    Reset(FALSE, TRUE);
+    changeDuringPreview = TRUE;
+    assert(DoSave() && externalWarnings == 0 && backups == 1 && sysWrites == 1);
+    assert(userWrites == 0 && broadcasts == 1);
+
+    /* Missing at both load and save is not a conflict. */
+    Reset(FALSE, FALSE);
+    missingUser = TRUE;
+    assert(DoRefresh());
+    assert(PathList_Add(&g_userPath, L"NewUserPath"));
+    g_app.dirty = TRUE;
+    assert(DoSave() && externalWarnings == 0 && backups == 1 && userWrites == 1);
 }
 
 int main(void)
@@ -412,16 +472,12 @@ int main(void)
     assert(g_app.dirty && closeAttempts == 0 && userWrites == 1 && warnings == 1);
 
     Reset(TRUE, FALSE);
-    g_rawUserAtLoad = PathList_Join(&g_snapshotUser);
-    assert(g_rawUserAtLoad);
     externalUser = TRUE;
     cancelAt = 1;
     assert(!DoSave() && g_app.dirty && userWrites == 0 &&
            lstrcmpW(g_userPath.entries[0].path, L"NewUserPath") == 0);
 
     Reset(TRUE, FALSE);
-    g_rawUserAtLoad = PathList_Join(&g_snapshotUser);
-    assert(g_rawUserAtLoad);
     externalUser = TRUE;
     assert(DoSave() && backups == 1 && userWrites == 1 && prompts == 3);
 
@@ -468,6 +524,7 @@ int main(void)
     TestExpansionBounds();
     TestLoadCapacity();
     TestLongDiff();
+    TestExternalChanges();
     puts("WinPath save, close, restore, backup and expansion regression tests passed.");
     return 0;
 }
