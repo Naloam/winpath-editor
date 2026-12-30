@@ -201,6 +201,25 @@ static void DoMoveDown(PathList *pl, HWND hList)
     ListView_SetItemState(hList, sel + 1, LVIS_SELECTED | LVIS_FOCUSED, 0xFFFF);
 }
 
+/* Snapshot the exact registry read used to build the displayed lists.
+   NULL raw pointers mean a missing value, not a failed or empty read. */
+static PathList g_snapshotUser;
+static PathList g_snapshotSys;
+static BOOL g_hasSnapshot = FALSE;
+static wchar_t *g_rawUserAtLoad = NULL;
+static wchar_t *g_rawSysAtLoad = NULL;
+
+static void SaveSnapshot(wchar_t *user, wchar_t *sys)
+{
+    CopyMemory(&g_snapshotUser, &g_userPath, sizeof(PathList));
+    CopyMemory(&g_snapshotSys, &g_sysPath, sizeof(PathList));
+    g_hasSnapshot = TRUE;
+    if (g_rawUserAtLoad) HeapFree(GetProcessHeap(), 0, g_rawUserAtLoad);
+    if (g_rawSysAtLoad) HeapFree(GetProcessHeap(), 0, g_rawSysAtLoad);
+    g_rawUserAtLoad = user;
+    g_rawSysAtLoad = sys;
+}
+
 static BOOL DoRefresh(void)
 {
     wchar_t *user = NULL, *sys = NULL;
@@ -228,6 +247,8 @@ static BOOL DoRefresh(void)
     PathList_Validate(&g_userPath);
     PathList_Validate(&g_sysPath);
 
+    SaveSnapshot(user, sys);
+    user = sys = NULL; /* Ownership transferred to the snapshot. */
     g_app.dirty = FALSE;
     g_hasUndo = FALSE;
     UI_RefreshLists();
@@ -269,50 +290,32 @@ static void DoEdit(PathList *pl, HWND hList, int iItem)
     SetWindowSubclass(hEdit, EditSubclassProc, 0, 0);
 }
 
-/* Snapshot of PATH at load time, for diff comparison. */
-static PathList g_snapshotUser;
-static PathList g_snapshotSys;
-static BOOL g_hasSnapshot = FALSE;
-
-/* Raw registry PATH strings at load time, for external change detection. */
-static wchar_t *g_rawUserAtLoad = NULL;
-static wchar_t *g_rawSysAtLoad  = NULL;
-
-static void SaveSnapshot(void)
+/* Compare persisted raw strings, retaining NULL for a missing value. */
+static BOOL RawPathEqual(const wchar_t *a, const wchar_t *b)
 {
-    DWORD len;
-    CopyMemory(&g_snapshotUser, &g_userPath, sizeof(PathList));
-    CopyMemory(&g_snapshotSys,  &g_sysPath,  sizeof(PathList));
-    g_hasSnapshot = TRUE;
-
-    /* Save raw registry values for external change detection. */
-    if (g_rawUserAtLoad) { HeapFree(GetProcessHeap(), 0, g_rawUserAtLoad); g_rawUserAtLoad = NULL; }
-    if (g_rawSysAtLoad)  { HeapFree(GetProcessHeap(), 0, g_rawSysAtLoad);  g_rawSysAtLoad  = NULL; }
-    Reg_ReadUserPath(HKEY_CURRENT_USER, &g_rawUserAtLoad, &len);
-    Reg_ReadSystemPath(&g_rawSysAtLoad, &len);
+    if (!a || !b) return a == b;
+    return lstrcmpW(a, b) == 0;
 }
 
-/* Check if PATH has been modified externally since we loaded it.
-   Returns: 0 = no change, 1 = user changed, 2 = sys changed, 3 = both changed. */
-static int CheckExternalChanges(void)
+static BOOL ReadPathComplete(BOOL system, wchar_t **out)
 {
-    wchar_t *curUser = NULL, *curSys = NULL;
-    DWORD len;
-    int result = 0;
+    LONG status = Reg_ReadPathForBackup(system, out);
+    return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
+}
 
-    if (g_rawUserAtLoad) {
-        if (Reg_ReadUserPath(HKEY_CURRENT_USER, &curUser, &len)) {
-            if (lstrcmpW(curUser, g_rawUserAtLoad) != 0)
-                result |= 1;
-            HeapFree(GetProcessHeap(), 0, curUser);
-        }
+/* Read the edited values once, before the prompts. The caller owns the
+   returned buffers, even on an incomplete read. -1 is a read failure. */
+static int CheckExternalChanges(BOOL userChanged, BOOL sysChanged,
+                                wchar_t **curUser, wchar_t **curSys)
+{
+    int result = 0;
+    if (userChanged) {
+        if (!ReadPathComplete(FALSE, curUser)) return -1;
+        if (!RawPathEqual(*curUser, g_rawUserAtLoad)) result |= 1;
     }
-    if (g_rawSysAtLoad) {
-        if (Reg_ReadSystemPath(&curSys, &len)) {
-            if (lstrcmpW(curSys, g_rawSysAtLoad) != 0)
-                result |= 2;
-            HeapFree(GetProcessHeap(), 0, curSys);
-        }
+    if (sysChanged) {
+        if (!ReadPathComplete(TRUE, curSys)) return -1;
+        if (!RawPathEqual(*curSys, g_rawSysAtLoad)) result |= 2;
     }
     return result;
 }
@@ -351,6 +354,7 @@ static BOOL WriteEditedPath(const PathList *edited, PathList *snapshot, wchar_t 
 static BOOL DoSave(void)
 {
     wchar_t *diffUser, *diffSys, *diffMsg, *backupFile;
+    wchar_t *checkedUser = NULL, *checkedSys = NULL;
     BOOL userChanged = !g_hasSnapshot || PathTextChanged(&g_snapshotUser, &g_userPath);
     BOOL sysChanged = !g_hasSnapshot || PathTextChanged(&g_snapshotSys, &g_sysPath);
     BOOL userSaved = FALSE, sysSaved = FALSE;
@@ -364,7 +368,12 @@ static BOOL DoSave(void)
     }
 
     /* Never overwrite the unedited PATH. */
-    rc = CheckExternalChanges() & ((userChanged ? 1 : 0) | (sysChanged ? 2 : 0));
+    rc = CheckExternalChanges(userChanged, sysChanged, &checkedUser, &checkedSys);
+    if (rc < 0) {
+        MessageBoxW(g_app.hMain, L"Couldn't read the edited PATH values. No changes were written.",
+                    L"Save Failed", MB_OK | MB_ICONERROR);
+        goto cancelled;
+    }
     if (rc) {
         wchar_t msg[256];
         wsprintfW(msg, L"PATH has been modified externally since WinPath Editor was opened.\n"
@@ -375,7 +384,7 @@ static BOOL DoSave(void)
                   (rc & 2) ? L"System PATH" : L"");
         rc = MessageBoxW(g_app.hMain, msg, L"External Changes Detected",
                          MB_OKCANCEL | MB_ICONWARNING);
-        if (rc != IDOK) return FALSE;
+        if (rc != IDOK) goto cancelled;
     }
 
     /* Build diff preview. */
@@ -398,7 +407,7 @@ static BOOL DoSave(void)
     if (!diffMsg) {
         MessageBoxW(g_app.hMain, L"Unable to build the complete PATH changes preview. Nothing was saved.",
                     L"Save Failed", MB_OK | MB_ICONERROR);
-        return FALSE;
+        goto cancelled;
     }
 
     /* Show diff and confirm. */
@@ -406,7 +415,7 @@ static BOOL DoSave(void)
                      MB_OKCANCEL | MB_ICONINFORMATION);
     HeapFree(GetProcessHeap(), 0, diffMsg);
 
-    if (rc != IDOK) return FALSE;
+    if (rc != IDOK) goto cancelled;
 
     /* Capture live values after all prompts, not the edited lists (or the
        earlier snapshots, which may predate an external change). */
@@ -415,9 +424,21 @@ static BOOL DoSave(void)
         LONG userRead = Reg_ReadPathForBackup(FALSE, &currentUser);
         LONG sysRead = Reg_ReadPathForBackup(TRUE, &currentSys);
 
+        BOOL fullRead = (userRead == ERROR_SUCCESS || userRead == ERROR_FILE_NOT_FOUND) &&
+                        (sysRead == ERROR_SUCCESS || sysRead == ERROR_FILE_NOT_FOUND);
+        if (fullRead &&
+            ((userChanged && !RawPathEqual(currentUser, checkedUser)) ||
+             (sysChanged && !RawPathEqual(currentSys, checkedSys)))) {
+            if (currentUser) HeapFree(GetProcessHeap(), 0, currentUser);
+            if (currentSys) HeapFree(GetProcessHeap(), 0, currentSys);
+            MessageBoxW(g_app.hMain, L"PATH changed while the save was being confirmed. "
+                        L"No changes were written. Review the changes and save again.",
+                        L"WinPath Editor", MB_OK | MB_ICONWARNING);
+            goto cancelled;
+        }
+
         backupFile = NULL;
-        if ((userRead == ERROR_SUCCESS || userRead == ERROR_FILE_NOT_FOUND) &&
-            (sysRead == ERROR_SUCCESS || sysRead == ERROR_FILE_NOT_FOUND))
+        if (fullRead)
             backupFile = Backup_Save(currentUser ? currentUser : L"",
                                      currentSys ? currentSys : L"");
         if (currentUser) HeapFree(GetProcessHeap(), 0, currentUser);
@@ -426,10 +447,13 @@ static BOOL DoSave(void)
             MessageBoxW(g_app.hMain,
                 L"Couldn't back up the current PATH. No changes were written.",
                 L"WinPath Editor", MB_OK | MB_ICONWARNING);
-            return FALSE;
+            goto cancelled;
         }
         HeapFree(GetProcessHeap(), 0, backupFile);
     }
+
+    if (checkedUser) HeapFree(GetProcessHeap(), 0, checkedUser);
+    if (checkedSys) HeapFree(GetProcessHeap(), 0, checkedSys);
 
     if (userChanged)
         userSaved = WriteEditedPath(&g_userPath, &g_snapshotUser, &g_rawUserAtLoad);
@@ -457,6 +481,11 @@ static BOOL DoSave(void)
     MessageBoxW(g_app.hMain, L"PATH saved successfully.\nNew terminals will pick up changes.",
                 L"WinPath Editor", MB_OK | MB_ICONINFORMATION);
     return TRUE;
+
+cancelled:
+    if (checkedUser) HeapFree(GetProcessHeap(), 0, checkedUser);
+    if (checkedSys) HeapFree(GetProcessHeap(), 0, checkedSys);
+    return FALSE;
 }
 
 static void DoRestore(void)
@@ -791,7 +820,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
         UI_CreateControls(hwnd, g_app.hInst);
         if (!DoRefresh()) return -1;
-        SaveSnapshot();
         return 0;
 
     case WM_SIZE:
