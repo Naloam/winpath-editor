@@ -3,6 +3,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#define STRSAFE_NO_DEPRECATE
+#include <strsafe.h>
 #include "ui.h"
 #include "resource.h"
 #include "path.h"
@@ -71,7 +73,7 @@ static void ListView_InsertPathEntry(HWND hList, int idx, const PathEntry *pe, i
         icon = L"[?]";      /* unknown */
     }
 
-    wsprintfW(buf, L"%s  %s", icon, pe->path);
+    if (FAILED(StringCchPrintfW(buf, ARRAYSIZE(buf), L"%s  %s", icon, pe->path))) return;
     lvi.pszText  = buf;
     ListView_InsertItem(hList, &lvi);
 }
@@ -380,28 +382,29 @@ static BOOL DoSave(void)
     diffUser = g_hasSnapshot ? PathList_Diff(&g_snapshotUser, &g_userPath, L"User PATH") : NULL;
     diffSys  = g_hasSnapshot ? PathList_Diff(&g_snapshotSys,  &g_sysPath,  L"System PATH") : NULL;
 
-    /* Combine diffs into one message. */
-    diffLen = (diffUser ? lstrlenW(diffUser) : 0) + (diffSys ? lstrlenW(diffSys) : 0) + 64;
-    diffMsg = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, diffLen * sizeof(wchar_t));
-    if (diffMsg) {
-        diffMsg[0] = L'\0';
-        if (diffUser) lstrcatW(diffMsg, diffUser);
-        if (diffSys) {
-            if (diffUser) lstrcatW(diffMsg, L"\r\n");
-            lstrcatW(diffMsg, diffSys);
+    /* Never allow saving with an incomplete or missing preview. */
+    diffMsg = NULL;
+    if (diffUser && diffSys) {
+        diffLen = lstrlenW(diffUser) + lstrlenW(diffSys) + 64;
+        diffMsg = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)diffLen * sizeof(wchar_t));
+        if (diffMsg && FAILED(StringCchPrintfW(diffMsg, diffLen, L"%s\r\n%s\r\nProceed with save?",
+                                             diffUser, diffSys))) {
+            HeapFree(GetProcessHeap(), 0, diffMsg);
+            diffMsg = NULL;
         }
-        lstrcatW(diffMsg, L"\r\nProceed with save?");
+    }
+    if (diffUser) HeapFree(GetProcessHeap(), 0, diffUser);
+    if (diffSys) HeapFree(GetProcessHeap(), 0, diffSys);
+    if (!diffMsg) {
+        MessageBoxW(g_app.hMain, L"Unable to build the complete PATH changes preview. Nothing was saved.",
+                    L"Save Failed", MB_OK | MB_ICONERROR);
+        return FALSE;
     }
 
     /* Show diff and confirm. */
-    rc = MessageBoxW(g_app.hMain,
-        diffMsg ? diffMsg : L"Save PATH changes?",
-        L"WinPath Editor — Confirm Save",
-        MB_OKCANCEL | MB_ICONINFORMATION);
-
-    if (diffUser) HeapFree(GetProcessHeap(), 0, diffUser);
-    if (diffSys)  HeapFree(GetProcessHeap(), 0, diffSys);
-    if (diffMsg)  HeapFree(GetProcessHeap(), 0, diffMsg);
+    rc = MessageBoxW(g_app.hMain, diffMsg, L"WinPath Editor — Confirm Save",
+                     MB_OKCANCEL | MB_ICONINFORMATION);
+    HeapFree(GetProcessHeap(), 0, diffMsg);
 
     if (rc != IDOK) return FALSE;
 

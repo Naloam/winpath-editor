@@ -295,19 +295,22 @@ int PathList_RemoveDuplicates(PathList *pl)
 
 /* ---- Diff ---- */
 
-static void AppendStr(wchar_t **buf, int *len, int *cap, const wchar_t *text)
+static BOOL AppendStr(wchar_t **buf, int *len, int *cap, const wchar_t *text)
 {
     int needed = lstrlenW(text) + 1;
-    while (*len + needed > *cap) {
-        *cap *= 2;
-        wchar_t *newbuf = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, *cap * sizeof(wchar_t));
-        if (!newbuf) return;
-        CopyMemory(newbuf, *buf, *len * sizeof(wchar_t));
-        HeapFree(GetProcessHeap(), 0, *buf);
+    if (*len + needed > *cap) {
+        int newcap = *cap;
+        wchar_t *newbuf;
+        while (*len + needed > newcap) newcap *= 2;
+        newbuf = (wchar_t *)HeapReAlloc(GetProcessHeap(), 0, *buf,
+                                      (SIZE_T)newcap * sizeof(wchar_t));
+        if (!newbuf) return FALSE;
         *buf = newbuf;
+        *cap = newcap;
     }
-    lstrcpyW(*buf + *len, text);
+    CopyMemory(*buf + *len, text, (SIZE_T)needed * sizeof(wchar_t));
     *len += needed - 1;
+    return TRUE;
 }
 
 wchar_t *PathList_Diff(const PathList *old_pl, const PathList *new_pl, const wchar_t *label)
@@ -321,8 +324,9 @@ wchar_t *PathList_Diff(const PathList *old_pl, const PathList *new_pl, const wch
     if (!buf) return NULL;
     buf[0] = L'\0';
 
-    wsprintfW(line, L"%s:\r\n", label);
-    AppendStr(&buf, &len, &cap, line);
+    /* wsprintfW has a 1024-byte limit; a valid editor entry can be much longer. */
+    if (FAILED(StringCchPrintfW(line, ARRAYSIZE(line), L"%s:\r\n", label)) ||
+        !AppendStr(&buf, &len, &cap, line)) goto failed;
 
     /* Find additions and moves. */
     for (i = 0; i < new_pl->count; i++) {
@@ -331,16 +335,16 @@ wchar_t *PathList_Diff(const PathList *old_pl, const PathList *new_pl, const wch
             if (lstrcmpW(new_pl->entries[i].path, old_pl->entries[j].path) == 0) {
                 found = TRUE;
                 if (i != j) {
-                    wsprintfW(line, L"  \x2191 %s #%d -> #%d\r\n",
-                              new_pl->entries[i].path, j + 1, i + 1);
-                    AppendStr(&buf, &len, &cap, line);
+                    if (FAILED(StringCchPrintfW(line, ARRAYSIZE(line), L"  \x2191 %s #%d -> #%d\r\n",
+                                               new_pl->entries[i].path, j + 1, i + 1)) ||
+                        !AppendStr(&buf, &len, &cap, line)) goto failed;
                 }
                 break;
             }
         }
         if (!found) {
-            wsprintfW(line, L"  + %s\r\n", new_pl->entries[i].path);
-            AppendStr(&buf, &len, &cap, line);
+            if (FAILED(StringCchPrintfW(line, ARRAYSIZE(line), L"  + %s\r\n", new_pl->entries[i].path)) ||
+                !AppendStr(&buf, &len, &cap, line)) goto failed;
         }
     }
 
@@ -354,17 +358,20 @@ wchar_t *PathList_Diff(const PathList *old_pl, const PathList *new_pl, const wch
             }
         }
         if (!found) {
-            wsprintfW(line, L"  - %s\r\n", old_pl->entries[i].path);
-            AppendStr(&buf, &len, &cap, line);
+            if (FAILED(StringCchPrintfW(line, ARRAYSIZE(line), L"  - %s\r\n", old_pl->entries[i].path)) ||
+                !AppendStr(&buf, &len, &cap, line)) goto failed;
         }
     }
 
     /* If no changes, say so. */
-    if (len == lstrlenW(label) + 3) {
-        AppendStr(&buf, &len, &cap, L"  (no changes)\r\n");
-    }
+    if (len == lstrlenW(label) + 3 &&
+        !AppendStr(&buf, &len, &cap, L"  (no changes)\r\n")) goto failed;
 
     return buf;
+
+failed:
+    HeapFree(GetProcessHeap(), 0, buf);
+    return NULL;
 }
 
 /* ---- Backup ---- */

@@ -11,11 +11,18 @@ static BOOL userOK, sysOK;
 static BOOL externalUser, backupExists, backupReadable, backupOK, missingUser, readFails;
 static BOOL writeBeforeBackup, userWasWritten, sysWasWritten;
 static int backups;
+static BOOL failDiff, previewSeen;
+static const wchar_t *expectedPreviewPath;
 static const wchar_t *rawUserFixture, *rawSysFixture;
 
 static int WINAPI FakeMessageBox(HWND owner, LPCWSTR text, LPCWSTR title, UINT flags)
 {
-    (void)owner; (void)text; (void)title;
+    (void)owner; (void)title;
+    if (expectedPreviewPath && flags == (MB_OKCANCEL | MB_ICONINFORMATION)) {
+        assert(wcsstr(text, expectedPreviewPath));
+        assert(wcsstr(text, L"Proceed with save?"));
+        previewSeen = TRUE;
+    }
     if (flags == (MB_OK | MB_ICONWARNING)) warnings++;
     if (++prompts == cancelAt) return IDCANCEL;
     return (flags & MB_YESNOCANCEL) == MB_YESNOCANCEL ? IDYES : IDOK;
@@ -69,6 +76,12 @@ static BOOL FakeLoadBackup(const wchar_t *name, PathList *user, PathList *sys)
     return TRUE;
 }
 
+static wchar_t *FakeDiff(const PathList *old_pl, const PathList *new_pl, const wchar_t *label)
+{
+    return failDiff ? NULL : PathList_Diff(old_pl, new_pl, label);
+}
+
+#define PathList_Diff FakeDiff
 #define MessageBoxW FakeMessageBox
 #define RegCreateKeyExW FakeCreateKey
 #define Backup_Save FakeBackup
@@ -78,6 +91,7 @@ static BOOL FakeLoadBackup(const wchar_t *name, PathList *user, PathList *sys)
 #undef Backup_Save
 #undef Backup_FindLatest
 #undef Backup_Load
+#undef PathList_Diff
 
 LONG Reg_ReadPathForBackup(BOOL is_system, wchar_t **out)
 {
@@ -154,6 +168,8 @@ static void Reset(BOOL editUser, BOOL editSys)
     userOK = sysOK = TRUE;
     externalUser = backupExists = backupReadable = missingUser = readFails = FALSE;
     rawUserFixture = rawSysFixture = NULL;
+    failDiff = previewSeen = FALSE;
+    expectedPreviewPath = NULL;
     userWasWritten = sysWasWritten = FALSE;
     writeBeforeBackup = backupOK = TRUE;
     backups = 0;
@@ -324,6 +340,41 @@ static void TestLoadCapacity(void)
     assert(!userWrites && !sysWrites);
 }
 
+/* Exercise max-length additions, removals, moves and diff buffer growth. */
+static void TestLongDiff(void)
+{
+    wchar_t a[PATH_MAX_LEN], b[PATH_MAX_LEN], c[PATH_MAX_LEN];
+    wchar_t *diff;
+    wmemset(a, L'A', PATH_MAX_LEN - 1);
+    wmemset(b, L'B', PATH_MAX_LEN - 1);
+    wmemset(c, L'C', PATH_MAX_LEN - 1);
+    a[PATH_MAX_LEN - 1] = b[PATH_MAX_LEN - 1] = c[PATH_MAX_LEN - 1] = L'\0';
+    Reset(FALSE, FALSE);
+    PathList_Init(&g_snapshotUser, FALSE);
+    PathList_Init(&g_userPath, FALSE);
+    assert(PathList_Add(&g_snapshotUser, a));
+    assert(PathList_Add(&g_snapshotUser, b));
+    assert(PathList_Add(&g_userPath, b));
+    assert(PathList_Add(&g_userPath, c));
+    diff = PathList_Diff(&g_snapshotUser, &g_userPath, L"User PATH");
+    assert(diff && wcsstr(diff, a) && wcsstr(diff, b) && wcsstr(diff, c));
+    assert(wcsstr(diff, L" #2 -> #1\r\n"));
+    assert(wcsstr(diff, L"  + C") && wcsstr(diff, L"  - A"));
+    assert(lstrlenW(diff) > 4096);
+    HeapFree(GetProcessHeap(), 0, diff);
+
+    expectedPreviewPath = c;
+    cancelAt = 1;
+    assert(!DoSave() && previewSeen && g_app.dirty);
+    assert(!userWrites && !sysWrites && !backups && !broadcasts);
+    expectedPreviewPath = NULL;
+
+    Reset(TRUE, TRUE);
+    failDiff = TRUE;
+    assert(!DoSave() && g_app.dirty && prompts == 1);
+    assert(!userWrites && !sysWrites && !backups && !broadcasts);
+}
+
 int main(void)
 {
     Reset(TRUE, FALSE);
@@ -416,6 +467,7 @@ int main(void)
     TestBackupFiles();
     TestExpansionBounds();
     TestLoadCapacity();
+    TestLongDiff();
     puts("WinPath save, close, restore, backup and expansion regression tests passed.");
     return 0;
 }

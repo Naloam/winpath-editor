@@ -60,7 +60,7 @@ int PathList_MarkDuplicates(PathList *pl);
 /* Remove entries marked as duplicate. Returns count removed. */
 int PathList_RemoveDuplicates(PathList *pl);
 
-/* Compute diff between old and new PathLists. Returns a heap-allocated string. Caller must free. */
+/* Compute a complete diff; returns NULL on failure. Caller must free the returned string. */
 wchar_t *PathList_Diff(const PathList *old_pl, const PathList *new_pl, const wchar_t *label);
 
 /* Back up current PATH text. Returns a heap-allocated filename only on success. */
