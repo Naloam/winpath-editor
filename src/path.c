@@ -320,6 +320,7 @@ wchar_t *PathList_Diff(const PathList *old_pl, const PathList *new_pl, const wch
     wchar_t line[PATH_MAX_LEN + 32];
     int i, j;
     BOOL found;
+    BOOL matched[PATH_MAX_ENTRIES] = { FALSE };
 
     if (!buf) return NULL;
     buf[0] = L'\0';
@@ -328,11 +329,14 @@ wchar_t *PathList_Diff(const PathList *old_pl, const PathList *new_pl, const wch
     if (FAILED(StringCchPrintfW(line, ARRAYSIZE(line), L"%s:\r\n", label)) ||
         !AppendStr(&buf, &len, &cap, line)) goto failed;
 
-    /* Find additions and moves. */
+    /* Match each old occurrence at most once, in stable order. Identical
+       text can appear more than once; matching only by membership hides
+       duplicate additions/removals and invents moves in unchanged lists. */
     for (i = 0; i < new_pl->count; i++) {
         found = FALSE;
         for (j = 0; j < old_pl->count; j++) {
-            if (lstrcmpW(new_pl->entries[i].path, old_pl->entries[j].path) == 0) {
+            if (!matched[j] && lstrcmpW(new_pl->entries[i].path, old_pl->entries[j].path) == 0) {
+                matched[j] = TRUE;
                 found = TRUE;
                 if (i != j) {
                     if (FAILED(StringCchPrintfW(line, ARRAYSIZE(line), L"  \x2191 %s #%d -> #%d\r\n",
@@ -348,16 +352,9 @@ wchar_t *PathList_Diff(const PathList *old_pl, const PathList *new_pl, const wch
         }
     }
 
-    /* Find removals. */
+    /* Every unmatched old occurrence was removed. */
     for (i = 0; i < old_pl->count; i++) {
-        found = FALSE;
-        for (j = 0; j < new_pl->count; j++) {
-            if (lstrcmpW(old_pl->entries[i].path, new_pl->entries[j].path) == 0) {
-                found = TRUE;
-                break;
-            }
-        }
-        if (!found) {
+        if (!matched[i]) {
             if (FAILED(StringCchPrintfW(line, ARRAYSIZE(line), L"  - %s\r\n", old_pl->entries[i].path)) ||
                 !AppendStr(&buf, &len, &cap, line)) goto failed;
         }

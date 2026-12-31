@@ -387,6 +387,45 @@ static void TestLongDiff(void)
     assert(!userWrites && !sysWrites && !backups && !broadcasts);
 }
 
+/* Equal path strings are separate occurrences in a PATH list. */
+static void TestDuplicateDiff(void)
+{
+    static const struct {
+        const wchar_t *oldText, *newText, *expected;
+    } cases[] = {
+        {L"A;A", L"A;A", L"User PATH:\r\n  (no changes)\r\n"},
+        {L"A;A", L"A", L"User PATH:\r\n  - A\r\n"},
+        {L"A", L"A;A", L"User PATH:\r\n  + A\r\n"},
+        {L"A;B;A", L"A;A;B",
+         L"User PATH:\r\n  \x2191 A #3 -> #2\r\n  \x2191 B #2 -> #3\r\n"},
+        {L"A;A;A", L"A", L"User PATH:\r\n  - A\r\n  - A\r\n"},
+        {L"A", L"A;A;A", L"User PATH:\r\n  + A\r\n  + A\r\n"},
+    };
+    unsigned int i;
+    wchar_t *diff;
+    Reset(FALSE, FALSE);
+    for (i = 0; i < ARRAYSIZE(cases); i++) {
+        assert(PathList_Parse(&g_snapshotUser, cases[i].oldText));
+        assert(PathList_Parse(&g_userPath, cases[i].newText));
+        diff = PathList_Diff(&g_snapshotUser, &g_userPath, L"User PATH");
+        assert(diff && lstrcmpW(diff, cases[i].expected) == 0);
+        HeapFree(GetProcessHeap(), 0, diff);
+    }
+
+    /* The actual Save confirmation must display the removed duplicate. */
+    assert(PathList_Parse(&g_snapshotUser, L"Duplicate;Duplicate"));
+    assert(PathList_Parse(&g_userPath, L"Duplicate"));
+    HeapFree(GetProcessHeap(), 0, g_rawUserAtLoad);
+    g_rawUserAtLoad = PathList_Join(&g_snapshotUser);
+    assert(g_rawUserAtLoad);
+    rawUserFixture = g_rawUserAtLoad;
+    expectedPreviewPath = L"  - Duplicate\r\n";
+    cancelAt = 1;
+    assert(!DoSave() && previewSeen && g_app.dirty);
+    assert(!userWrites && !sysWrites && !backups && !broadcasts);
+    expectedPreviewPath = NULL;
+}
+
 static void TestExternalChanges(void)
 {
     /* A missing value at load is distinct from an empty/present value. */
@@ -524,6 +563,7 @@ int main(void)
     TestExpansionBounds();
     TestLoadCapacity();
     TestLongDiff();
+    TestDuplicateDiff();
     TestExternalChanges();
     puts("WinPath save, close, restore, backup and expansion regression tests passed.");
     return 0;
