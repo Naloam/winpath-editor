@@ -474,6 +474,71 @@ static void TestExternalChanges(void)
     assert(DoSave() && externalWarnings == 0 && backups == 1 && userWrites == 1);
 }
 
+/* Reordering/deleting after validation must not let cached flags delete
+   the last copy or the wrong (now first) occurrence. */
+static void TestDedupAfterEdits(void)
+{
+    PathList *list = (PathList *)HeapAlloc(GetProcessHeap(), 0, sizeof(PathList));
+    assert(list);
+    PathList_Init(list, FALSE);
+
+    assert(PathList_Parse(list, L"C:\\A;c:\\a\\;C:\\B"));
+    assert(PathList_MarkDuplicates(list) == 1);
+    assert(PathList_Remove(list, 0));
+    assert(PathList_RemoveDuplicates(list) == 0);
+    assert(list->count == 2 && lstrcmpW(list->entries[0].path, L"c:\\a\\") == 0);
+    assert(!(list->entries[0].status & PST_DUPLICATE));
+
+    assert(PathList_Parse(list, L"C:\\A;C:\\B;c:\\a\\"));
+    assert(PathList_MarkDuplicates(list) == 1);
+    assert(PathList_MoveUp(list, 2));
+    assert(PathList_MoveUp(list, 1));
+    assert(PathList_RemoveDuplicates(list) == 1);
+    assert(list->count == 2 && lstrcmpW(list->entries[0].path, L"c:\\a\\") == 0);
+    assert(lstrcmpW(list->entries[1].path, L"C:\\B") == 0);
+
+    assert(PathList_Parse(list, L"C:\\A;C:\\B"));
+    assert(PathList_MarkDuplicates(list) == 0);
+    assert(PathList_Add(list, L"c:\\a\\"));
+    assert(PathList_RemoveDuplicates(list) == 1 && list->count == 2);
+    HeapFree(GetProcessHeap(), 0, list);
+}
+
+static void TestDedupExpansionChange(void)
+{
+    PathList *list = (PathList *)HeapAlloc(GetProcessHeap(), 0, sizeof(PathList));
+    static const wchar_t fixture[] = L"WINPATH_EDITOR_DEDUP_FIXTURE";
+    assert(list);
+    PathList_Init(list, FALSE);
+    assert(SetEnvironmentVariableW(fixture, L"C:\\FixtureA"));
+    assert(PathList_Parse(list, L"C:\\FixtureA;%WINPATH_EDITOR_DEDUP_FIXTURE%"));
+    assert(PathList_MarkDuplicates(list) == 1);
+    assert(SetEnvironmentVariableW(fixture, L"C:\\FixtureB"));
+    assert(PathList_RemoveDuplicates(list) == 0 && list->count == 2);
+    assert(!(list->entries[1].status & PST_DUPLICATE));
+    assert(SetEnvironmentVariableW(fixture, NULL));
+    HeapFree(GetProcessHeap(), 0, list);
+}
+
+static void TestDedupUndo(void)
+{
+    Reset(FALSE, FALSE);
+    g_hasUndo = FALSE;
+    assert(PathList_Parse(&g_userPath, L"C:\\A;c:\\a\\;C:\\B"));
+    assert(PathList_Parse(&g_sysPath, L"D:\\X;d:\\x\\"));
+    assert(PathList_MarkDuplicates(&g_userPath) == 1);
+    assert(PathList_MarkDuplicates(&g_sysPath) == 1);
+    DoDedup();
+    assert(g_userPath.count == 2 && g_sysPath.count == 1);
+    assert(g_hasUndo);
+    DoDedup(); /* A no-op must not replace the useful undo snapshot. */
+    RestoreUndoSnapshot();
+    assert(g_userPath.count == 3 && g_sysPath.count == 2);
+    assert(g_userPath.entries[1].status & PST_DUPLICATE);
+    assert(g_sysPath.entries[1].status & PST_DUPLICATE);
+    assert(!g_hasUndo && !userWrites && !sysWrites && !broadcasts);
+}
+
 int main(void)
 {
     Reset(TRUE, FALSE);
@@ -564,6 +629,9 @@ int main(void)
     TestLoadCapacity();
     TestLongDiff();
     TestDuplicateDiff();
+    TestDedupAfterEdits();
+    TestDedupExpansionChange();
+    TestDedupUndo();
     TestExternalChanges();
     puts("WinPath save, close, restore, backup and expansion regression tests passed.");
     return 0;

@@ -39,6 +39,8 @@ static void RestoreUndoSnapshot(void)
     CopyMemory(&g_userPath, &g_undoUser, sizeof(PathList));
     CopyMemory(&g_sysPath,  &g_undoSys,  sizeof(PathList));
     g_hasUndo = FALSE;
+    PathList_MarkDuplicates(&g_userPath);
+    PathList_MarkDuplicates(&g_sysPath);
     g_app.dirty = TRUE;
     UI_RefreshLists();
 }
@@ -160,6 +162,7 @@ static void DoDelete(PathList *pl, HWND hList)
 
     SaveUndoSnapshot();
     PathList_Remove(pl, realIdx);
+    PathList_MarkDuplicates(pl);
     g_app.dirty = TRUE;
     UI_RefreshLists();
 }
@@ -177,6 +180,7 @@ static void DoMoveUp(PathList *pl, HWND hList)
 
     SaveUndoSnapshot();
     PathList_MoveUp(pl, realIdx);
+    PathList_MarkDuplicates(pl);
     g_app.dirty = TRUE;
     UI_RefreshLists();
     /* Re-select the moved item. */
@@ -196,6 +200,7 @@ static void DoMoveDown(PathList *pl, HWND hList)
 
     SaveUndoSnapshot();
     PathList_MoveDown(pl, realIdx);
+    PathList_MarkDuplicates(pl);
     g_app.dirty = TRUE;
     UI_RefreshLists();
     ListView_SetItemState(hList, sel + 1, LVIS_SELECTED | LVIS_FOCUSED, 0xFFFF);
@@ -589,8 +594,17 @@ static void DoExport(void)
 
 static void DoDedup(void)
 {
-    int r1 = PathList_RemoveDuplicates(&g_userPath);
-    int r2 = PathList_RemoveDuplicates(&g_sysPath);
+    int r1, r2;
+    r1 = PathList_MarkDuplicates(&g_userPath);
+    r2 = PathList_MarkDuplicates(&g_sysPath);
+    if (r1 + r2 == 0) {
+        UI_RefreshLists();
+        MessageBoxW(g_app.hMain, L"No duplicates found.", L"Dedup", MB_OK);
+        return;
+    }
+    SaveUndoSnapshot();
+    r1 = PathList_RemoveDuplicates(&g_userPath);
+    r2 = PathList_RemoveDuplicates(&g_sysPath);
     if (r1 + r2 > 0) {
         g_app.dirty = TRUE;
         UI_RefreshLists();
@@ -936,6 +950,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     pl->entries[i] = pl->entries[i - 1];
                 pl->entries[targetRealIdx] = tmp;
                 pl->count++;
+                PathList_MarkDuplicates(pl);
 
                 g_app.dirty = TRUE;
                 UI_RefreshLists();

@@ -284,6 +284,9 @@ int PathList_RemoveDuplicates(PathList *pl)
 {
     int removed = 0;
     int i;
+    /* Flags travel with entries and may be stale after a deletion, move,
+       edit or environment expansion change. Recompute against current order. */
+    PathList_MarkDuplicates(pl);
     for (i = pl->count - 1; i >= 0; i--) {
         if (pl->entries[i].status & PST_DUPLICATE) {
             PathList_Remove(pl, i);
