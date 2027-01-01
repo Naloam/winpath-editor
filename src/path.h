@@ -57,7 +57,7 @@ BOOL PathList_Set(PathList *pl, int index, const wchar_t *path);
 /* Mark duplicate entries (normalized comparison). Returns count of duplicates found. */
 int PathList_MarkDuplicates(PathList *pl);
 
-/* Remove entries marked as duplicate. Returns count removed. */
+/* Recompute duplicates in current list order and remove later occurrences. */
 int PathList_RemoveDuplicates(PathList *pl);
 
 /* Compute a complete diff; returns NULL on failure. Caller must free the returned string. */
