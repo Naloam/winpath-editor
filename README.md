@@ -89,6 +89,7 @@ The build sets `DYNAMIC_BASE`, `NX_COMPAT`, and `HIGH_ENTROPY_VA`. MSVC build is
 ## Limitations
 
 - This is an **early beta**. Use with care.
+- New or edited entries must fit as one PATH row (1–2047 UTF-16 code units; no semicolons, line breaks or trailing spaces/tabs). Invalid or overlong edits are rejected without changing the list or undo history.
 - Always review the diff preview before saving.
 - The app creates automatic backups, but you should also back up your PATH manually before first use.
 

@@ -41,6 +41,9 @@ void PathList_Validate(PathList *pl);
 /* Serialize PathList back to semicolon-delimited string (uses original paths). Caller must free. */
 wchar_t *PathList_Join(const PathList *pl);
 
+/* Check whether a new entry round-trips intact through PATH serialization. */
+BOOL PathList_IsValidEntry(const wchar_t *path);
+
 /* Add a path at the end. Returns TRUE on success. */
 BOOL PathList_Add(PathList *pl, const wchar_t *path);
 
