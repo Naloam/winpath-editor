@@ -123,6 +123,31 @@ void UI_UpdateStatus(void)
 
 /* ---- Button command handlers ---- */
 
+/* index -1 adds an entry; existing identical text is a no-op.
+   Check every failure condition before overwriting the undo snapshot. */
+static BOOL ApplyPathEdit(PathList *pl, int index, const wchar_t *path)
+{
+    if (index < -1 || index >= pl->count || !path) return FALSE;
+    if (index >= 0 && lstrcmpW(pl->entries[index].path, path) == 0) return TRUE;
+    if (!PathList_IsValidEntry(path) || (index == -1 && pl->count >= PATH_MAX_ENTRIES))
+        return FALSE;
+
+    SaveUndoSnapshot();
+    if (index == -1) PathList_Add(pl, path);
+    else PathList_Set(pl, index, path);
+    PathList_Validate(pl);
+    g_app.dirty = TRUE;
+    UI_RefreshLists();
+    return TRUE;
+}
+
+static void ShowInvalidPathEdit(void)
+{
+    MessageBoxW(g_app.hMain,
+        L"Cannot add or edit this PATH entry. Use one non-empty path (at most 2047 UTF-16 code units), without semicolons, line breaks or trailing spaces/tabs. The list can hold at most 256 entries.",
+        L"Invalid PATH Entry", MB_OK | MB_ICONWARNING);
+}
+
 static void DoAdd(PathList *pl)
 {
     wchar_t buf[MAX_PATH] = {0};
@@ -136,14 +161,13 @@ static void DoAdd(PathList *pl)
 
     pidl = SHBrowseForFolderW(&bi);
     if (pidl) {
-        SHGetPathFromIDListW(pidl, buf);
+        BOOL found = SHGetPathFromIDListW(pidl, buf);
         CoTaskMemFree(pidl);
-        if (buf[0]) {
-            SaveUndoSnapshot();
-            PathList_Add(pl, buf);
-            PathList_Validate(pl);
-            g_app.dirty = TRUE;
-            UI_RefreshLists();
+        if (!found) {
+            MessageBoxW(g_app.hMain, L"Could not obtain the selected folder path.",
+                        L"Add PATH Entry", MB_OK | MB_ICONWARNING);
+        } else if (!ApplyPathEdit(pl, -1, buf)) {
+            ShowInvalidPathEdit();
         }
     }
 }
@@ -624,18 +648,20 @@ static LRESULT CALLBACK EditSubclassProc(HWND hEdit, UINT msg, WPARAM wp, LPARAM
     (void)uidRef; (void)dwRef;
     if (msg == WM_KEYDOWN) {
         if (wp == VK_RETURN) {
-            wchar_t buf[PATH_MAX_LEN];
-            GetWindowTextW(hEdit, buf, PATH_MAX_LEN);
+            wchar_t buf[PATH_MAX_LEN] = {0};
+            int length = GetWindowTextLengthW(hEdit);
+            BOOL readable = length >= 0 && length < PATH_MAX_LEN &&
+                GetWindowTextW(hEdit, buf, PATH_MAX_LEN) == length;
             int realIdx = (int)GetWindowLongPtrW(hEdit, GWLP_USERDATA);
             /* Determine which PathList this belongs to by checking parent list. */
             HWND hList = GetParent(hEdit);
             PathList *pl = (hList == g_app.hListUser) ? &g_userPath : &g_sysPath;
-            SaveUndoSnapshot();
-            PathList_Set(pl, realIdx, buf);
-            PathList_Validate(pl);
-            g_app.dirty = TRUE;
+            /* Closing the edit before refresh/dialog avoids a focus-loss
+               handler destroying the control during a nested message loop. */
+            RemoveWindowSubclass(hEdit, EditSubclassProc, uidRef);
             DestroyWindow(hEdit);
-            UI_RefreshLists();
+            if (!readable || realIdx < 0 || !ApplyPathEdit(pl, realIdx, buf))
+                ShowInvalidPathEdit();
             return 0;
         }
         if (wp == VK_ESCAPE) {

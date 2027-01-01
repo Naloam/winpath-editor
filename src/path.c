@@ -160,13 +160,21 @@ wchar_t *PathList_Join(const PathList *pl)
     return buf;
 }
 
+/* Match the serializer/parser's single-entry contract for new edits.
+   Imported text remains governed by PathList_Parse. */
+BOOL PathList_IsValidEntry(const wchar_t *path)
+{
+    size_t len;
+    if (!path) return FALSE;
+    len = wcslen(path);
+    if (len == 0 || len >= PATH_MAX_LEN) return FALSE;
+    if (path[len - 1] == L' ' || path[len - 1] == L'\t') return FALSE;
+    return wcspbrk(path, L";\r\n") == NULL;
+}
+
 BOOL PathList_Add(PathList *pl, const wchar_t *path)
 {
-    int len;
-    if (pl->count >= PATH_MAX_ENTRIES || !path)
-        return FALSE;
-    len = lstrlenW(path);
-    if (len == 0 || len >= PATH_MAX_LEN)
+    if (pl->count >= PATH_MAX_ENTRIES || !PathList_IsValidEntry(path))
         return FALSE;
     lstrcpyW(pl->entries[pl->count].path, path);
     pl->entries[pl->count].expanded[0] = L'\0';
@@ -211,11 +219,7 @@ BOOL PathList_MoveDown(PathList *pl, int index)
 
 BOOL PathList_Set(PathList *pl, int index, const wchar_t *path)
 {
-    int len;
-    if (index < 0 || index >= pl->count || !path)
-        return FALSE;
-    len = lstrlenW(path);
-    if (len >= PATH_MAX_LEN)
+    if (index < 0 || index >= pl->count || !PathList_IsValidEntry(path))
         return FALSE;
     lstrcpyW(pl->entries[index].path, path);
     return TRUE;

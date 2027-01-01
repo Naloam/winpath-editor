@@ -539,8 +539,106 @@ static void TestDedupUndo(void)
     assert(!g_hasUndo && !userWrites && !sysWrites && !broadcasts);
 }
 
+
+static void TestSingleEntryRoundTrip(void)
+{
+    static const wchar_t *invalid[] = {
+        NULL, L"", L";", L"C:\\A;C:\\B", L"A\rB", L"A\nB", L"A ", L"A\t", L" \t"
+    };
+    static const wchar_t *valid[] = {
+        L"C:\\Program Files\\Tool", L" leading", L"%SystemRoot%\\bin", L"C:\\",
+        L"\\\\fixture\\share", L"C:\\\x76EE\x5F55"
+    };
+    PathList *list = (PathList *)HeapAlloc(GetProcessHeap(), 0, sizeof(PathList));
+    PathList *roundtrip = (PathList *)HeapAlloc(GetProcessHeap(), 0, sizeof(PathList));
+    wchar_t longPath[PATH_MAX_LEN + 1], *joined;
+    size_t i;
+    assert(list && roundtrip);
+    PathList_Init(list, FALSE);
+    PathList_Init(roundtrip, FALSE);
+    assert(PathList_Add(list, L"Original"));
+    for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        assert(!PathList_Add(list, invalid[i]));
+        assert(!PathList_Set(list, 0, invalid[i]));
+        assert(list->count == 1 && lstrcmpW(list->entries[0].path, L"Original") == 0);
+    }
+    wmemset(longPath, L'x', PATH_MAX_LEN);
+    longPath[PATH_MAX_LEN] = L'\0';
+    assert(!PathList_Add(list, longPath));
+    assert(!PathList_Set(list, 0, longPath));
+    longPath[PATH_MAX_LEN - 1] = L'\0';
+    assert(PathList_Set(list, 0, longPath));
+    for (i = 0; i < sizeof(valid) / sizeof(valid[0]); i++)
+        assert(PathList_Add(list, valid[i]));
+    joined = PathList_Join(list);
+    assert(joined && PathList_Parse(roundtrip, joined));
+    assert(roundtrip->count == list->count);
+    for (i = 0; i < (size_t)list->count; i++)
+        assert(lstrcmpW(roundtrip->entries[i].path, list->entries[i].path) == 0);
+    HeapFree(GetProcessHeap(), 0, joined);
+    HeapFree(GetProcessHeap(), 0, list);
+    HeapFree(GetProcessHeap(), 0, roundtrip);
+}
+
+
+static void TestSingleEntryEditUndo(void)
+{
+    int i;
+    Reset(FALSE, FALSE);
+    g_app.dirty = g_hasUndo = FALSE;
+    assert(!ApplyPathEdit(&g_userPath, 0, L"New;Extra"));
+    assert(!ApplyPathEdit(&g_userPath, -1, L""));
+    assert(ApplyPathEdit(&g_userPath, 0, L"OldUserPath"));
+    assert(!g_app.dirty && !g_hasUndo);
+
+    assert(ApplyPathEdit(&g_userPath, 0, L"EditedPath"));
+    assert(g_app.dirty && g_hasUndo);
+    assert(!ApplyPathEdit(&g_userPath, 0, L"Bad "));
+    assert(ApplyPathEdit(&g_userPath, 0, L"EditedPath"));
+    RestoreUndoSnapshot();
+    assert(lstrcmpW(g_userPath.entries[0].path, L"OldUserPath") == 0);
+    assert(lstrcmpW(g_sysPath.entries[0].path, L"OldSystemPath") == 0);
+
+    Reset(FALSE, FALSE);
+    g_app.dirty = g_hasUndo = FALSE;
+    for (i = 1; i < PATH_MAX_ENTRIES; i++)
+        assert(PathList_Add(&g_userPath, L"Fixture"));
+    assert(!ApplyPathEdit(&g_userPath, -1, L"Overflow"));
+    assert(g_userPath.count == PATH_MAX_ENTRIES && !g_app.dirty && !g_hasUndo);
+    assert(!userWrites && !sysWrites && !broadcasts);
+}
+
+static void TestOverlongInlineEdit(void)
+{
+    HWND parent, edit;
+    wchar_t overlong[PATH_MAX_LEN + 1];
+    Reset(FALSE, FALSE);
+    g_app.dirty = g_hasUndo = FALSE;
+    wmemset(overlong, L'x', PATH_MAX_LEN);
+    overlong[PATH_MAX_LEN] = L'\0';
+    parent = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPED,
+        0, 0, 100, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    assert(parent);
+    edit = CreateWindowExW(0, L"EDIT", overlong, WS_CHILD | ES_AUTOHSCROLL,
+        0, 0, 100, 20, parent, NULL, GetModuleHandleW(NULL), NULL);
+    assert(edit && GetWindowTextLengthW(edit) == PATH_MAX_LEN);
+    g_app.hListUser = parent;
+    SetWindowLongPtrW(edit, GWLP_USERDATA, 0);
+    assert(SetWindowSubclass(edit, EditSubclassProc, 0, 0));
+    EditSubclassProc(edit, WM_KEYDOWN, VK_RETURN, 0, 0, 0);
+    assert(!IsWindow(edit) && warnings == 1);
+    assert(!g_app.dirty && !g_hasUndo);
+    assert(lstrcmpW(g_userPath.entries[0].path, L"OldUserPath") == 0);
+    assert(!userWrites && !sysWrites && !broadcasts);
+    g_app.hListUser = NULL;
+    DestroyWindow(parent);
+}
+
 int main(void)
 {
+    TestSingleEntryRoundTrip();
+    TestSingleEntryEditUndo();
+    TestOverlongInlineEdit();
     Reset(TRUE, FALSE);
     sysOK = FALSE;
     assert(DoSave() && !g_app.dirty && userWrites == 1 && sysWrites == 0 && broadcasts == 1);
