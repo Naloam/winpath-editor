@@ -1,8 +1,10 @@
 /* Exercise the real UI save and close logic without touching PATH or opening dialogs. */
 #include <windows.h>
+#include <commdlg.h>
 #include <assert.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <string.h>
 #include "../src/path.h"
 #include "../src/registry.h"
 
@@ -15,11 +17,20 @@ static BOOL failDiff, previewSeen, changeDuringPreview;
 static int externalWarnings;
 static const wchar_t *expectedPreviewPath;
 static const wchar_t *rawUserFixture, *rawSysFixture;
+static const wchar_t *exportTarget;
+static int exportSuccess, exportErrors, exportWrites, exportFailure;
+static BOOL exportShortWrite, exportFlushFailure, exportCloseFailure, exportJoinFailure;
+static int exportJoins;
+
 
 static int WINAPI FakeMessageBox(HWND owner, LPCWSTR text, LPCWSTR title, UINT flags)
 {
     (void)owner;
     if (lstrcmpW(title, L"External Changes Detected") == 0) externalWarnings++;
+    if (lstrcmpW(title, L"Export") == 0) {
+        if (flags == (MB_OK | MB_ICONINFORMATION)) exportSuccess++;
+        if (flags == (MB_OK | MB_ICONERROR)) exportErrors++;
+    }
     if (changeDuringPreview && flags == (MB_OKCANCEL | MB_ICONINFORMATION))
         externalUser = TRUE;
     if (expectedPreviewPath && flags == (MB_OKCANCEL | MB_ICONINFORMATION)) {
@@ -85,6 +96,52 @@ static wchar_t *FakeDiff(const PathList *old_pl, const PathList *new_pl, const w
     return failDiff ? NULL : PathList_Diff(old_pl, new_pl, label);
 }
 
+static BOOL WINAPI FakeSaveFileName(LPOPENFILENAMEW ofn)
+{
+    if (!exportTarget) return FALSE;
+    assert(wcslen(exportTarget) < ofn->nMaxFile);
+    lstrcpyW(ofn->lpstrFile, exportTarget);
+    return TRUE;
+}
+
+static BOOL WINAPI FakeExportWrite(HANDLE h, LPCVOID data, DWORD size, LPDWORD written, LPOVERLAPPED ov)
+{
+    exportWrites++;
+    if (exportWrites == exportFailure) {
+        if (exportShortWrite) return WriteFile(h, data, size / 2, written, ov);
+        SetLastError(ERROR_DISK_FULL);
+        *written = 0;
+        return FALSE;
+    }
+    return WriteFile(h, data, size, written, ov);
+}
+
+static BOOL WINAPI FakeExportFlush(HANDLE h)
+{
+    if (exportFlushFailure) {
+        SetLastError(ERROR_WRITE_FAULT);
+        return FALSE;
+    }
+    return FlushFileBuffers(h);
+}
+
+static BOOL WINAPI FakeExportClose(HANDLE h)
+{
+    BOOL ok = CloseHandle(h);
+    return exportCloseFailure ? FALSE : ok;
+}
+
+static wchar_t *FakeExportJoin(const PathList *pl)
+{
+    if (exportJoinFailure && ++exportJoins == 2) return NULL;
+    return PathList_Join(pl);
+}
+
+#define GetSaveFileNameW FakeSaveFileName
+#define WriteFile FakeExportWrite
+#define FlushFileBuffers FakeExportFlush
+#define CloseHandle FakeExportClose
+#define PathList_Join FakeExportJoin
 #define PathList_Diff FakeDiff
 #define MessageBoxW FakeMessageBox
 #define RegCreateKeyExW FakeCreateKey
@@ -96,6 +153,11 @@ static wchar_t *FakeDiff(const PathList *old_pl, const PathList *new_pl, const w
 #undef Backup_FindLatest
 #undef Backup_Load
 #undef PathList_Diff
+#undef GetSaveFileNameW
+#undef WriteFile
+#undef FlushFileBuffers
+#undef CloseHandle
+#undef PathList_Join
 
 LONG Reg_ReadPathForBackup(BOOL is_system, wchar_t **out)
 {
@@ -634,6 +696,100 @@ static void TestOverlongInlineEdit(void)
     DestroyWindow(parent);
 }
 
+static void ExpectExportFile(const wchar_t *file, const wchar_t *expected)
+{
+    wchar_t contents[256] = {0};
+    DWORD read = 0, size = (DWORD)(wcslen(expected) * sizeof(wchar_t));
+    HANDLE h = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    assert(h != INVALID_HANDLE_VALUE);
+    assert(GetFileSize(h, NULL) == size);
+    assert(ReadFile(h, contents, sizeof(contents), &read, NULL) && read == size);
+    assert(memcmp(contents, expected, size) == 0);
+    assert(CloseHandle(h));
+}
+
+static void TestExportFiles(void)
+{
+    static const wchar_t initial[] = L"previous export";
+    static const wchar_t complete[] =
+        L"User PATH:\r\nNewUserPath;%SystemRoot%\\System32\r\n\r\nSystem PATH:\r\nNewSystemPath\r\n";
+    static const wchar_t empty[] = L"User PATH:\r\n\r\n\r\nSystem PATH:\r\n\r\n";
+    wchar_t temp[MAX_PATH], dir[MAX_PATH], file[MAX_PATH], other[MAX_PATH];
+    DWORD written;
+    HANDLE h;
+    int failure;
+    BOOL dirty;
+    Reset(TRUE, TRUE);
+    assert(PathList_Add(&g_userPath, L"%SystemRoot%\\System32"));
+    dirty = g_app.dirty;
+    assert(GetTempPathW(MAX_PATH, temp) > 0);
+    assert(GetTempFileNameW(temp, L"wpe", 0, dir));
+    assert(DeleteFileW(dir) && CreateDirectoryW(dir, NULL));
+    assert(swprintf_s(file, MAX_PATH, L"%s\\export.txt", dir) > 0);
+    assert(swprintf_s(other, MAX_PATH, L"%s\\new.txt", dir) > 0);
+
+    h = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    assert(h != INVALID_HANDLE_VALUE);
+    assert(WriteFile(h, initial, sizeof(initial) - sizeof(wchar_t), &written, NULL));
+    assert(written == sizeof(initial) - sizeof(wchar_t) && CloseHandle(h));
+
+    exportTarget = file;
+    /* Every individual write, a short write, flush, close and allocation
+       failure must report failure without damaging the old export. */
+    for (failure = 1; failure <= 9; failure++) {
+        exportWrites = exportSuccess = exportErrors = exportJoins = 0;
+        exportFailure = failure <= 5 ? failure : failure == 6 ? 4 : 0;
+        exportShortWrite = failure == 6;
+        exportFlushFailure = failure == 7;
+        exportCloseFailure = failure == 8;
+        exportJoinFailure = failure == 9;
+        DoExport();
+        assert(exportSuccess == 0 && exportErrors == 1);
+        ExpectExportFile(file, initial);
+    }
+    exportFailure = 0;
+    exportShortWrite = exportFlushFailure = exportCloseFailure = exportJoinFailure = FALSE;
+
+    /* A real file held open without FILE_SHARE_DELETE blocks replacement. */
+    h = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    assert(h != INVALID_HANDLE_VALUE);
+    exportSuccess = exportErrors = 0;
+    DoExport();
+    assert(exportSuccess == 0 && exportErrors == 1);
+    assert(CloseHandle(h));
+    ExpectExportFile(file, initial);
+
+    exportSuccess = exportErrors = 0;
+    DoExport();
+    assert(exportSuccess == 1 && exportErrors == 0);
+    ExpectExportFile(file, complete);
+
+    /* A new destination must not appear after a failed or cancelled export. */
+    exportTarget = other;
+    exportSuccess = exportErrors = exportWrites = 0;
+    exportFailure = 2;
+    DoExport();
+    assert(exportSuccess == 0 && exportErrors == 1);
+    assert(GetFileAttributesW(other) == INVALID_FILE_ATTRIBUTES);
+    exportFailure = 0;
+    exportTarget = NULL;
+    exportSuccess = exportErrors = 0;
+    DoExport();
+    assert(!exportSuccess && !exportErrors);
+    assert(GetFileAttributesW(other) == INVALID_FILE_ATTRIBUTES);
+
+    exportTarget = other;
+    PathList_Init(&g_userPath, FALSE);
+    PathList_Init(&g_sysPath, TRUE);
+    DoExport();
+    assert(exportSuccess == 1 && !exportErrors);
+    ExpectExportFile(other, empty);
+    assert(g_app.dirty == dirty && !userWrites && !sysWrites && !broadcasts);
+    exportTarget = NULL;
+    /* A successful directory removal also detects leftover temporary files. */
+    assert(DeleteFileW(file) && DeleteFileW(other) && RemoveDirectoryW(dir));
+}
+
 int main(void)
 {
     TestSingleEntryRoundTrip();
@@ -723,6 +879,7 @@ int main(void)
     assert(!userWrites && !sysWrites && !broadcasts);
 
     TestBackupFiles();
+    TestExportFiles();
     TestExpansionBounds();
     TestLoadCapacity();
     TestLongDiff();
@@ -731,6 +888,6 @@ int main(void)
     TestDedupExpansionChange();
     TestDedupUndo();
     TestExternalChanges();
-    puts("WinPath save, close, restore, backup and expansion regression tests passed.");
+    puts("WinPath save, close, restore, backup, export and expansion regression tests passed.");
     return 0;
 }
