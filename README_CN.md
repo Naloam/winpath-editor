@@ -68,6 +68,8 @@ build.bat mingw    # 强制使用 MinGW
 %LOCALAPPDATA%\WinPathEditor\backup\path-backup-YYYYMMDD-HHMMSS.txt
 ```
 
+导出会先将用户和系统 PATH 完整写入并刷新到同目录临时文件，再替换目标文件；失败时提示错误。
+
 ## 快捷键
 
 | 按键 | 操作 |

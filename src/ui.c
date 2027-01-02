@@ -567,52 +567,84 @@ done:
     HeapFree(GetProcessHeap(), 0, latest);
 }
 
+/* Stage a complete export in the destination directory. Do not truncate an
+   existing export before we know both sections were written and flushed. */
+static BOOL WriteExportText(HANDLE file, const wchar_t *text)
+{
+    DWORD bytes = (DWORD)(wcslen(text) * sizeof(wchar_t)), written = 0;
+    return bytes == 0 || (WriteFile(file, text, bytes, &written, NULL) && written == bytes);
+}
+
+static BOOL ExportPathsToFile(const wchar_t *file)
+{
+    wchar_t absolute[MAX_PATH], temp[MAX_PATH], *name;
+    wchar_t *user = NULL, *sys = NULL;
+    DWORD length, tick;
+    size_t prefix;
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    BOOL ok = FALSE;
+    int i;
+
+    length = GetFullPathNameW(file, MAX_PATH, absolute, &name);
+    if (!length || length >= MAX_PATH || !name || !*name) return FALSE;
+    prefix = (size_t)(name - absolute);
+
+    user = PathList_Join(&g_userPath);
+    sys = PathList_Join(&g_sysPath);
+    if (!user || !sys) goto done;
+
+    /* CREATE_NEW prevents accidentally truncating another process's temp
+       file. The same directory permits replacement without a cross-volume copy. */
+    CopyMemory(temp, absolute, prefix * sizeof(wchar_t));
+    tick = GetTickCount();
+    for (i = 0; i < 100; i++) {
+        if (FAILED(StringCchPrintfW(temp + prefix, MAX_PATH - prefix,
+            L"wpe-export-%08lX-%08lX-%02d.tmp", GetCurrentProcessId(), tick, i)))
+            goto done;
+        if (lstrcmpiW(temp, absolute) == 0) continue;
+        hFile = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS)
+            goto done;
+    }
+    if (hFile == INVALID_HANDLE_VALUE) goto done;
+
+    ok = WriteExportText(hFile, L"User PATH:\r\n")
+      && WriteExportText(hFile, user)
+      && WriteExportText(hFile, L"\r\n\r\nSystem PATH:\r\n")
+      && WriteExportText(hFile, sys)
+      && WriteExportText(hFile, L"\r\n")
+      && FlushFileBuffers(hFile);
+    if (!CloseHandle(hFile)) ok = FALSE;
+    if (ok) ok = MoveFileExW(temp, absolute, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!ok) DeleteFileW(temp);
+
+done:
+    if (user) HeapFree(GetProcessHeap(), 0, user);
+    if (sys) HeapFree(GetProcessHeap(), 0, sys);
+    return ok;
+}
+
 static void DoExport(void)
 {
     OPENFILENAMEW ofn = {0};
     wchar_t file[MAX_PATH] = L"path_export.txt";
-    wchar_t *joined;
-    HANDLE hFile;
-    DWORD written;
 
     ofn.lStructSize  = sizeof(ofn);
     ofn.hwndOwner    = g_app.hMain;
-    ofn.lpstrFilter  = L"Text Files (*.txt)\0*.txt\0All Files\0*.*\0";
+    ofn.lpstrFilter  = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile    = file;
     ofn.nMaxFile     = MAX_PATH;
-    ofn.Flags        = OFN_OVERWRITEPROMPT;
+    ofn.Flags        = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
     ofn.lpstrDefExt  = L"txt";
 
-    if (!GetSaveFileNameW(&ofn))
+    if (!GetSaveFileNameW(&ofn)) return;
+    if (!ExportPathsToFile(file)) {
+        MessageBoxW(g_app.hMain, L"PATH export failed. Check the destination and available disk space.",
+                    L"Export", MB_OK | MB_ICONERROR);
         return;
-
-    hFile = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                        FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return;
-
-    /* Write user PATH. */
-    joined = PathList_Join(&g_userPath);
-    if (joined) {
-        wchar_t hdr[] = L"User PATH:\r\n";
-        WriteFile(hFile, hdr, lstrlenW(hdr) * sizeof(wchar_t), &written, NULL);
-        WriteFile(hFile, joined, lstrlenW(joined) * sizeof(wchar_t), &written, NULL);
-        wchar_t nl[] = L"\r\n\r\n";
-        WriteFile(hFile, nl, lstrlenW(nl) * sizeof(wchar_t), &written, NULL);
-        HeapFree(GetProcessHeap(), 0, joined);
     }
-
-    /* Write system PATH. */
-    joined = PathList_Join(&g_sysPath);
-    if (joined) {
-        wchar_t hdr[] = L"System PATH:\r\n";
-        WriteFile(hFile, hdr, lstrlenW(hdr) * sizeof(wchar_t), &written, NULL);
-        WriteFile(hFile, joined, lstrlenW(joined) * sizeof(wchar_t), &written, NULL);
-        wchar_t nl[] = L"\r\n";
-        WriteFile(hFile, nl, lstrlenW(nl) * sizeof(wchar_t), &written, NULL);
-        HeapFree(GetProcessHeap(), 0, joined);
-    }
-
-    CloseHandle(hFile);
     MessageBoxW(g_app.hMain, L"PATH exported successfully.", L"Export", MB_OK | MB_ICONINFORMATION);
 }
 
